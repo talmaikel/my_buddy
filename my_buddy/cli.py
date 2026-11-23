@@ -1,7 +1,7 @@
 """Command-line interface for my_buddy.
 
-    my_buddy chat  [--workspace PATH] [--model ID]   interactive session (default)
-    my_buddy ask   "request" [--workspace PATH] ...  one request, then exit
+    my_buddy chat  [--workspace PATH] [--model ID] [--mode whole|diff]   interactive session (default)
+    my_buddy ask   "request" [--workspace PATH] ...                     one request, then exit
     my_buddy models                                  check models on OpenRouter
 """
 
@@ -19,7 +19,7 @@ from rich.prompt import Confirm, Prompt
 from rich.syntax import Syntax
 from rich.table import Table
 
-from my_buddy import NAME, __version__, whole_file
+from my_buddy import NAME, __version__, diff_edit, whole_file
 from my_buddy.config import Settings, data_dir
 from my_buddy.llm import ChatResult, LLMError, OpenRouterClient
 from my_buddy.workspace import Workspace, WorkspaceError
@@ -36,20 +36,37 @@ app = typer.Typer(
 WorkspaceOpt = typer.Option(Path("."), "--workspace", "-w", help="Project folder the model may read and change.")
 ModelOpt = typer.Option(None, "--model", "-m", help="OpenRouter model ID (asks if omitted).")
 YesOpt = typer.Option(False, "--yes", "-y", help="Write files without asking for confirmation.")
+ModeOpt = typer.Option(
+    None, "--mode", help="Edit mode: 'whole' (model returns whole files) or 'diff' (model returns a unified diff). "
+    "Default: diff when the workspace already has files, whole when it is empty.",
+)
+
+MODES = ("whole", "diff")
 
 
 # ---------------------------------------------------------------- helpers
 
-def banner(workspace: Workspace, model: str) -> None:
+def banner(workspace: Workspace, model: str, mode: str = "whole") -> None:
     console.print(
         Panel.fit(
             f"[bold magenta]{NAME}[/] v{__version__}  -  your terminal coding buddy\n"
             f"workspace: [cyan]{workspace.root}[/]\n"
             f"model:     [green]{model}[/]\n"
+            f"mode:      [yellow]{mode}[/]\n"
             "type a request, or /help for commands",
             border_style="magenta",
         )
     )
+
+
+def pick_mode(workspace: Workspace, given: Optional[str]) -> str:
+    """Use the given mode, or default to diff for an existing project and whole for an empty one."""
+    if given is None:
+        return "diff" if workspace.list_files() else "whole"
+    if given not in MODES:
+        console.print(f"[red]Unknown mode {given!r}. Use one of: {', '.join(MODES)}.[/]")
+        raise typer.Exit(2)
+    return given
 
 
 def pick_model(settings: Settings, given: Optional[str]) -> str:
@@ -84,18 +101,17 @@ def log_run(record: dict) -> None:
         fh.write(json.dumps(record) + "\n")
 
 
-def handle_request(
-    client: OpenRouterClient, workspace: Workspace, model: str, request: str, auto_yes: bool
-) -> None:
-    """Milestone 1 flow: send request + current files, receive whole files, write them."""
-    messages = whole_file.build_messages(workspace, request)
+def call_model(
+    client: OpenRouterClient, model: str, messages: list[dict], request: str, log_mode: str
+) -> ChatResult:
+    """One model call: show a spinner, print the stats line and log the run."""
     with console.status(f"[magenta]{NAME}[/] is thinking with {model} ..."):
         result = client.chat(model, messages)
     print_stats(result)
     log_run(
         {
             "time": time.strftime("%Y-%m-%d %H:%M:%S"),
-            "mode": "whole_file",
+            "mode": log_mode,
             "model": result.model,
             "request": request,
             "prompt_tokens": result.prompt_tokens,
@@ -105,6 +121,26 @@ def handle_request(
             "attempts": result.attempts,
         }
     )
+    return result
+
+
+def handle_request(
+    client: OpenRouterClient, workspace: Workspace, model: str, request: str, auto_yes: bool,
+    mode: str = "whole",
+) -> None:
+    """Send one request in the chosen edit mode."""
+    if mode == "diff":
+        handle_diff_request(client, workspace, model, request, auto_yes)
+    else:
+        handle_whole_file_request(client, workspace, model, request, auto_yes)
+
+
+def handle_whole_file_request(
+    client: OpenRouterClient, workspace: Workspace, model: str, request: str, auto_yes: bool
+) -> None:
+    """Milestone 1 flow: send request + current files, receive whole files, write them."""
+    messages = whole_file.build_messages(workspace, request)
+    result = call_model(client, model, messages, request, "whole_file")
 
     try:
         edits = whole_file.parse_reply(result.content)
@@ -134,6 +170,45 @@ def handle_request(
         console.print(f"[green]wrote[/] {edit.path}")
 
 
+def handle_diff_request(
+    client: OpenRouterClient, workspace: Workspace, model: str, request: str, auto_yes: bool
+) -> None:
+    """Milestone 2 flow: send request + numbered, hashed files, receive a unified diff, apply it."""
+    snapshot = diff_edit.take_snapshot(workspace)  # hashes of exactly what the model is shown
+    messages = diff_edit.build_messages(workspace, request, snapshot)
+    result = call_model(client, model, messages, request, "diff")
+
+    try:
+        patch = diff_edit.parse_reply(result.content)
+    except diff_edit.ReplyFormatError as exc:
+        console.print(f"[red]Could not use the reply:[/] {exc}. No files were changed.")
+        console.print(Panel(result.content or "(empty reply)", title="raw reply"))
+        return
+
+    console.print(Syntax(patch, "diff", word_wrap=True))
+    note = diff_edit.explanation(result.content)
+    if note:
+        console.print(Panel(note, title="model notes", border_style="dim"))
+
+    try:
+        paths = diff_edit.validate_patch(workspace, patch, snapshot)
+    except diff_edit.PatchError as exc:
+        console.print(f"[red]Rejected patch:[/] {exc}. No files were changed.")
+        return
+
+    if not auto_yes and not Confirm.ask(f"Apply the patch to {len(paths)} file(s)?", default=True):
+        console.print("Skipped. No files were changed.")
+        return
+    try:
+        # Checks run again here: a file may have changed while we waited for confirmation.
+        diff_edit.apply_patch(workspace, patch, snapshot)
+    except diff_edit.PatchError as exc:
+        console.print(f"[red]Rejected patch:[/] {exc}. No files were changed.")
+        return
+    for rel in paths:
+        console.print(f"[green]patched[/] {rel}")
+
+
 def open_session(workspace_path: Path, model: Optional[str]) -> tuple[Settings, OpenRouterClient, Workspace, str]:
     settings = Settings.load()
     try:
@@ -151,15 +226,22 @@ HELP_TEXT = """[bold]Commands inside a session[/]
   /help           show this help
   /files          list files in the workspace
   /model [ID]     switch model (asks if no ID is given)
+  /mode [MODE]    switch edit mode: whole or diff (shows the current mode if none is given)
   /exit           quit
 Anything else is sent to the model as a request."""
 
 
 @app.command()
-def chat(workspace: Path = WorkspaceOpt, model: Optional[str] = ModelOpt, yes: bool = YesOpt) -> None:
+def chat(
+    workspace: Path = WorkspaceOpt,
+    model: Optional[str] = ModelOpt,
+    yes: bool = YesOpt,
+    mode: Optional[str] = ModeOpt,
+) -> None:
     """Start an interactive session in a workspace folder."""
     settings, client, ws, model_id = open_session(workspace, model)
-    banner(ws, model_id)
+    edit_mode = pick_mode(ws, mode)
+    banner(ws, model_id, edit_mode)
     while True:
         try:
             line = Prompt.ask(f"[bold magenta]{NAME}[/]").strip()
@@ -174,6 +256,15 @@ def chat(workspace: Path = WorkspaceOpt, model: Optional[str] = ModelOpt, yes: b
             console.print(HELP_TEXT)
         elif line == "/files":
             console.print("\n".join(ws.list_files()) or "(workspace is empty)")
+        elif line == "/mode" or line.startswith("/mode "):
+            arg = line[len("/mode"):].strip()
+            if not arg:
+                console.print(f"mode: [yellow]{edit_mode}[/]  (use /mode whole or /mode diff)")
+            elif arg in MODES:
+                edit_mode = arg
+                console.print(f"mode: [yellow]{edit_mode}[/]")
+            else:
+                console.print(f"Unknown mode {arg!r}. Use one of: {', '.join(MODES)}.")
         elif line.startswith("/model"):
             arg = line[len("/model"):].strip()
             model_id = arg or pick_model(Settings(api_key=None, default_model=None, models=settings.models), None)
@@ -182,7 +273,7 @@ def chat(workspace: Path = WorkspaceOpt, model: Optional[str] = ModelOpt, yes: b
             console.print(f"Unknown command {line}. Type /help.")
         else:
             try:
-                handle_request(client, ws, model_id, line, yes)
+                handle_request(client, ws, model_id, line, yes, edit_mode)
             except LLMError as exc:
                 console.print(f"[red]Model call failed:[/] {exc}")
     console.print(f"Bye from {NAME}!")
@@ -194,12 +285,14 @@ def ask(
     workspace: Path = WorkspaceOpt,
     model: Optional[str] = ModelOpt,
     yes: bool = YesOpt,
+    mode: Optional[str] = ModeOpt,
 ) -> None:
     """Send a single request and exit (handy for scripted comparisons)."""
     _, client, ws, model_id = open_session(workspace, model)
-    banner(ws, model_id)
+    edit_mode = pick_mode(ws, mode)
+    banner(ws, model_id, edit_mode)
     try:
-        handle_request(client, ws, model_id, request, yes)
+        handle_request(client, ws, model_id, request, yes, edit_mode)
     except LLMError as exc:
         console.print(f"[red]Model call failed:[/] {exc}")
         raise typer.Exit(1)
@@ -254,7 +347,7 @@ def models(
 def main(ctx: typer.Context) -> None:
     """my_buddy: a terminal coding assistant."""
     if ctx.invoked_subcommand is None:
-        ctx.invoke(chat, workspace=Path("."), model=None, yes=False)
+        ctx.invoke(chat, workspace=Path("."), model=None, yes=False, mode=None)
 
 
 if __name__ == "__main__":
