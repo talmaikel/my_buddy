@@ -1,0 +1,12 @@
+{
+  "name": "Shakshuka",
+  "servings": 4,
+  "ingredients": [
+    {"name": "eggs", "quantity": 6, "unit": "piece"},
+    {"name": "crushed tomatoes", "quantity": 800, "unit": "g"},
+    {"name": "onion", "quantity": 1, "unit": "piece"},
+    {"name": "olive oil", "quantity": 2, "unit": "tbsp"},
+    {"name": "sweet paprika", "quantity": 1, "unit": "tsp"},
+    {"name": "cumin", "quantity": 0.5, "unit": "tsp"}
+  ]
+}
