@@ -8,7 +8,7 @@ carries out its requests safely inside the workspace, and reports results.
 ## Layout
 
 ```
-my_buddy/      the harness (Python package)
+my_buddy/      the harness (Python package; compare.py holds the `compare` helpers)
 tests/         unit tests for the harness itself
 workspace/     the demo project the model builds (a recipe calculator); the only folder the model can touch
 samples/       inputs for running the demo program (kept outside the workspace)
@@ -31,6 +31,8 @@ my_buddy chat -w workspace -m openai/gpt-4o-mini
 my_buddy ask "add a --servings option" -w workspace -m openai/gpt-4o-mini
 my_buddy ask "round the results" -w workspace --mode diff
 my_buddy chat -w workspace --mode whole
+my_buddy compare "round the results" -w workspace -m openai/gpt-4o-mini \
+    --check "python -m pytest -q" --timeout 30  # whole-file vs diff on the same change
 my_buddy models                                 # cheapest tool-capable models on OpenRouter
 my_buddy models google/gemini-2.5-flash         # check one model's price and tool support
 my_buddy --help
@@ -47,11 +49,41 @@ files, `whole` when it is empty). The current mode is shown in the banner.
 - `diff`: the model returns one unified diff (git style, 3 lines of context). It is shown with
   colors before you confirm. Before anything is written, `my_buddy` checks that every path stays
   inside the workspace, that no file changed since the model read it (SHA-256), and that the whole
-  patch passes `git apply --check`. Then it applies the patch with `git apply`: either every file
-  is changed or none is. Diff mode needs `git` installed; the workspace does not have to be a repo.
+  patch passes `git apply --check`. If only that git check fails, `my_buddy` tries one repair:
+  it strips copied line-number prefixes (`  53 | code`), finds each hunk in the file (ignoring
+  trailing whitespace, closest match to the stated line, ambiguous matches rejected), restores the
+  exact file text of context/removed lines and recomputes the `@@` numbers. The repaired patch goes
+  through every check again; if the repair fails, the original git error is shown. Then it applies
+  the patch with `git apply`: either every file is changed or none is.
+  If the reply cannot be parsed or the patch fails any check, the model gets one follow-up in the
+  same conversation with the exact error and the current content of the files it tried to change,
+  and is asked for a corrected diff (`--max-fix-attempts N`, default 1, on `chat` and `ask`). If
+  every attempt fails, the edit is reported as failed and nothing is changed.
+  Diff mode needs `git` installed; the workspace does not have to be a repo.
 
-Every model call prints output tokens, input tokens, elapsed time (including retries) and cost
-when OpenRouter reports it, and is appended to `.my_buddy/runs.jsonl`.
+Every request prints output tokens, input tokens, elapsed time (including retries) and cost
+when OpenRouter reports it; in diff mode these are totals over all model calls, with the number
+of calls. Every model call is appended to `.my_buddy/runs.jsonl` (in diff mode with its call
+number, outcome and error).
+
+### Comparing whole-file and diff editing
+
+`my_buddy compare "REQUEST" -w WORKSPACE -m MODEL --check "COMMAND" [--timeout 30]
+[--max-fix-attempts 1]` measures both edit modes on the same change:
+
+1. The workspace is copied into two fresh temporary folders (`.my_buddy`, `.venv`, `venv`,
+   `node_modules` and caches are not copied). The real workspace is never modified.
+2. The same request and model run once in `whole` mode and once in `diff` mode, using the normal
+   request code; results are applied automatically, without prompts.
+3. If a mode's edit was applied, `COMMAND` runs inside that copy (split with `shlex`, no shell,
+   stopped after `--timeout` seconds) and passes on exit code 0. If the edit was not applied (for
+   diff mode: a parse error, hash mismatch or `git apply --check` failure even after the fix
+   attempts), the edit counts as FAILED and the check is shown as `not run`.
+4. A table shows one row per mode: edit applied (yes, or no with the reason), check result
+   (pass/fail/not run), output tokens, input tokens, elapsed seconds including retries, attempts
+   (model calls: 1, plus diff-mode fix attempts) and cost. Missing values show as `unavailable`.
+5. The rows are appended to `.my_buddy/compare.jsonl` with a timestamp, the model, the request,
+   the full failure reason and the check's exit detail.
 
 ## Running the harness tests
 

@@ -1,25 +1,30 @@
 """Command-line interface for my_buddy.
 
-    my_buddy chat  [--workspace PATH] [--model ID] [--mode whole|diff]   interactive session (default)
+    my_buddy chat  [--workspace PATH] [--model ID] [--mode whole|diff] [--max-fix-attempts N]
+                                                     interactive session (default)
     my_buddy ask   "request" [--workspace PATH] ...                     one request, then exit
+    my_buddy compare "request" --check "COMMAND" ...  whole-file vs diff editing on temporary copies
     my_buddy models                                  check models on OpenRouter
 """
 
 from __future__ import annotations
 
 import json
+import tempfile
 import time
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
 import typer
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.prompt import Confirm, Prompt
 from rich.syntax import Syntax
 from rich.table import Table
 
-from my_buddy import NAME, __version__, diff_edit, whole_file
+from my_buddy import NAME, __version__, compare as cmp, diff_edit, whole_file
 from my_buddy.config import Settings, data_dir
 from my_buddy.llm import ChatResult, LLMError, OpenRouterClient
 from my_buddy.workspace import Workspace, WorkspaceError
@@ -36,12 +41,25 @@ app = typer.Typer(
 WorkspaceOpt = typer.Option(Path("."), "--workspace", "-w", help="Project folder the model may read and change.")
 ModelOpt = typer.Option(None, "--model", "-m", help="OpenRouter model ID (asks if omitted).")
 YesOpt = typer.Option(False, "--yes", "-y", help="Write files without asking for confirmation.")
+FixOpt = typer.Option(
+    1, "--max-fix-attempts", min=0,
+    help="Diff mode: how many times the model may fix a patch that failed, after seeing the error.",
+)
 ModeOpt = typer.Option(
     None, "--mode", help="Edit mode: 'whole' (model returns whole files) or 'diff' (model returns a unified diff). "
     "Default: diff when the workspace already has files, whole when it is empty.",
 )
 
 MODES = ("whole", "diff")
+
+
+@dataclass
+class EditOutcome:
+    """What one request did: whether the edit was written, why not, and every model call made."""
+
+    applied: bool
+    reason: str | None = None
+    results: list[ChatResult] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------- helpers
@@ -95,19 +113,34 @@ def print_stats(result: ChatResult) -> None:
     )
 
 
+def print_total_stats(results: list[ChatResult]) -> None:
+    """One stats line summed over every model call of an edit (first try plus fix attempts).
+
+    A token count or cost is shown as unavailable if any call did not report it.
+    """
+    def total(values):
+        return None if any(v is None for v in values) else sum(values)
+
+    out_tokens = total([r.completion_tokens for r in results])
+    in_tokens = total([r.prompt_tokens for r in results])
+    cost = total([r.cost_usd for r in results])
+    elapsed = sum(r.elapsed_s for r in results)
+    console.print(
+        f"[dim]model={results[-1].model}  "
+        f"output tokens={'unavailable' if out_tokens is None else out_tokens}  "
+        f"input tokens={'unavailable' if in_tokens is None else in_tokens}  "
+        f"time={elapsed:.2f}s  calls={len(results)}  "
+        f"cost={'unavailable' if cost is None else f'${cost:.6f}'}[/]"
+    )
+
+
 def log_run(record: dict) -> None:
     """Append one JSON line per model call to .my_buddy/runs.jsonl (outside the workspace)."""
     with open(data_dir() / "runs.jsonl", "a", encoding="utf-8") as fh:
         fh.write(json.dumps(record) + "\n")
 
 
-def call_model(
-    client: OpenRouterClient, model: str, messages: list[dict], request: str, log_mode: str
-) -> ChatResult:
-    """One model call: show a spinner, print the stats line and log the run."""
-    with console.status(f"[magenta]{NAME}[/] is thinking with {model} ..."):
-        result = client.chat(model, messages)
-    print_stats(result)
+def log_call(result: ChatResult, request: str, log_mode: str, **extra) -> None:
     log_run(
         {
             "time": time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -119,94 +152,158 @@ def call_model(
             "cost_usd": result.cost_usd,
             "elapsed_s": round(result.elapsed_s, 3),
             "attempts": result.attempts,
+            **extra,
         }
     )
+
+
+def ask_model(client: OpenRouterClient, model: str, messages: list[dict]) -> ChatResult:
+    with console.status(f"[magenta]{NAME}[/] is thinking with {model} ..."):
+        return client.chat(model, messages)
+
+
+def call_model(
+    client: OpenRouterClient, model: str, messages: list[dict], request: str, log_mode: str
+) -> ChatResult:
+    """One model call: show a spinner, print the stats line and log the run."""
+    result = ask_model(client, model, messages)
+    print_stats(result)
+    log_call(result, request, log_mode)
     return result
 
 
 def handle_request(
     client: OpenRouterClient, workspace: Workspace, model: str, request: str, auto_yes: bool,
-    mode: str = "whole",
-) -> None:
+    mode: str = "whole", max_fix_attempts: int = 1,
+) -> EditOutcome:
     """Send one request in the chosen edit mode."""
     if mode == "diff":
-        handle_diff_request(client, workspace, model, request, auto_yes)
-    else:
-        handle_whole_file_request(client, workspace, model, request, auto_yes)
+        return handle_diff_request(client, workspace, model, request, auto_yes, max_fix_attempts)
+    return handle_whole_file_request(client, workspace, model, request, auto_yes)
 
 
 def handle_whole_file_request(
     client: OpenRouterClient, workspace: Workspace, model: str, request: str, auto_yes: bool
-) -> None:
+) -> EditOutcome:
     """Milestone 1 flow: send request + current files, receive whole files, write them."""
     messages = whole_file.build_messages(workspace, request)
-    result = call_model(client, model, messages, request, "whole_file")
+    result = ask_model(client, model, messages)
+    print_stats(result)
+    outcome = whole_file_attempt(workspace, result, auto_yes)
+    outcome.results = [result]
+    log_call(result, request, "whole_file", outcome="applied" if outcome.applied else "rejected",
+             error=outcome.reason)
+    return outcome
 
+
+def whole_file_attempt(workspace: Workspace, result: ChatResult, auto_yes: bool) -> EditOutcome:
     try:
         edits = whole_file.parse_reply(result.content)
     except whole_file.ReplyFormatError as exc:
-        console.print(f"[red]Could not use the reply:[/] {exc}. No files were changed.")
-        console.print(Panel(result.content or "(empty reply)", title="raw reply"))
-        return
+        console.print(f"[red]Could not use the reply:[/] {escape(str(exc))}. No files were changed.")
+        console.print(Panel(escape(result.content or "(empty reply)"), title="raw reply"))
+        return EditOutcome(False, str(exc))
 
     for edit in edits:
         try:
             workspace.resolve(edit.path)
         except WorkspaceError as exc:
-            console.print(f"[red]Rejected reply:[/] {exc}. No files were changed.")
-            return
+            console.print(f"[red]Rejected reply:[/] {escape(str(exc))}. No files were changed.")
+            return EditOutcome(False, str(exc))
         console.print(Syntax(edit.content, "python", line_numbers=True, word_wrap=True))
         console.print(f"[bold]{edit.path}[/]: {len(edit.content.splitlines())} lines")
 
     note = whole_file.explanation(result.content)
     if note:
-        console.print(Panel(note, title="model notes", border_style="dim"))
+        console.print(Panel(escape(note), title="model notes", border_style="dim"))
 
     if not auto_yes and not Confirm.ask(f"Write {len(edits)} file(s) to the workspace?", default=True):
         console.print("Skipped. No files were changed.")
-        return
+        return EditOutcome(False, "skipped by the user")
     for edit in edits:
         workspace.write_text(edit.path, edit.content)
         console.print(f"[green]wrote[/] {edit.path}")
+    return EditOutcome(True)
 
 
 def handle_diff_request(
-    client: OpenRouterClient, workspace: Workspace, model: str, request: str, auto_yes: bool
-) -> None:
-    """Milestone 2 flow: send request + numbered, hashed files, receive a unified diff, apply it."""
+    client: OpenRouterClient, workspace: Workspace, model: str, request: str, auto_yes: bool,
+    max_fix_attempts: int = 1,
+) -> EditOutcome:
+    """Milestone 2 flow: send request + hashed files, receive a unified diff, apply it.
+
+    If the reply cannot be parsed or the patch fails a check, the model gets the exact error and
+    the current files in the same conversation, up to `max_fix_attempts` more times.
+    """
     snapshot = diff_edit.take_snapshot(workspace)  # hashes of exactly what the model is shown
     messages = diff_edit.build_messages(workspace, request, snapshot)
-    result = call_model(client, model, messages, request, "diff")
+    total_calls = 1 + max(max_fix_attempts, 0)
+    results: list[ChatResult] = []
+    try:
+        for call in range(1, total_calls + 1):
+            if call > 1:
+                console.print(f"[yellow]retrying with the error (attempt {call}/{total_calls})[/]")
+            result = ask_model(client, model, messages)
+            results.append(result)
+            outcome, error, patch = diff_attempt(workspace, snapshot, result, auto_yes)
+            log_call(result, request, "diff", call=call, outcome=outcome, error=error)
+            if outcome == "applied":
+                return EditOutcome(True, None, results)
+            if outcome == "skipped":
+                return EditOutcome(False, "skipped by the user", results)
+            if call < total_calls:
+                # The follow-up shows the current files, so later patches are checked against them.
+                snapshot = diff_edit.take_snapshot(workspace)
+                messages = messages + [
+                    {"role": "assistant", "content": result.content},
+                    diff_edit.build_fix_message(error, patch, snapshot),
+                ]
+        console.print(
+            f"[red]Edit failed after {len(results)} model call(s).[/] Last error: {escape(error)}. "
+            "No files were changed."
+        )
+        return EditOutcome(False, error, results)
+    finally:
+        if results:
+            print_total_stats(results)
 
+
+def diff_attempt(
+    workspace: Workspace, snapshot: diff_edit.Snapshot, result: ChatResult, auto_yes: bool
+) -> tuple[str, str | None, str | None]:
+    """Parse, check, confirm and apply one reply. Returns (outcome, error, patch text if parsed)."""
     try:
         patch = diff_edit.parse_reply(result.content)
     except diff_edit.ReplyFormatError as exc:
-        console.print(f"[red]Could not use the reply:[/] {exc}. No files were changed.")
-        console.print(Panel(result.content or "(empty reply)", title="raw reply"))
-        return
+        console.print(f"[red]Could not use the reply:[/] {escape(str(exc))}. No files were changed.")
+        console.print(Panel(escape(result.content or "(empty reply)"), title="raw reply"))
+        return "rejected", str(exc), None
 
     console.print(Syntax(patch, "diff", word_wrap=True))
     note = diff_edit.explanation(result.content)
     if note:
-        console.print(Panel(note, title="model notes", border_style="dim"))
+        console.print(Panel(escape(note), title="model notes", border_style="dim"))
 
     try:
-        paths = diff_edit.validate_patch(workspace, patch, snapshot)
+        checked = diff_edit.check_patch(workspace, patch, snapshot)
     except diff_edit.PatchError as exc:
-        console.print(f"[red]Rejected patch:[/] {exc}. No files were changed.")
-        return
+        console.print(f"[red]Rejected patch:[/] {escape(str(exc))}. No files were changed.")
+        return "rejected", str(exc), patch
+    if checked.repairs:
+        console.print(f"[yellow]patch repaired: {escape('; '.join(checked.repairs))}[/]")
 
-    if not auto_yes and not Confirm.ask(f"Apply the patch to {len(paths)} file(s)?", default=True):
+    if not auto_yes and not Confirm.ask(f"Apply the patch to {len(checked.paths)} file(s)?", default=True):
         console.print("Skipped. No files were changed.")
-        return
+        return "skipped", None, patch
     try:
         # Checks run again here: a file may have changed while we waited for confirmation.
-        diff_edit.apply_patch(workspace, patch, snapshot)
+        diff_edit.apply_patch(workspace, checked.patch, snapshot)
     except diff_edit.PatchError as exc:
-        console.print(f"[red]Rejected patch:[/] {exc}. No files were changed.")
-        return
-    for rel in paths:
+        console.print(f"[red]Rejected patch:[/] {escape(str(exc))}. No files were changed.")
+        return "rejected", str(exc), patch
+    for rel in checked.paths:
         console.print(f"[green]patched[/] {rel}")
+    return "applied", None, patch
 
 
 def open_session(workspace_path: Path, model: Optional[str]) -> tuple[Settings, OpenRouterClient, Workspace, str]:
@@ -218,6 +315,59 @@ def open_session(workspace_path: Path, model: Optional[str]) -> tuple[Settings, 
         console.print(f"[red]{exc}[/]")
         raise typer.Exit(1)
     return settings, client, workspace, pick_model(settings, model)
+
+
+def run_compare(
+    client: OpenRouterClient, workspace: Workspace, model: str, request: str, check: str,
+    timeout: float = 30, max_fix_attempts: int = 1,
+) -> list[dict]:
+    """Run the request once per edit mode, each on its own temporary copy of the workspace.
+
+    The real workspace is only read. Edits are applied without prompts; the check command runs
+    in a copy only if that mode's edit was applied.
+    """
+    rows = []
+    with tempfile.TemporaryDirectory(prefix="my_buddy-compare-") as tmp:
+        for mode in MODES:
+            copy = Workspace(cmp.copy_workspace(workspace.root, Path(tmp) / mode))
+            console.rule(f"[bold]{mode}[/] mode  ({copy.root})")
+            try:
+                outcome = handle_request(client, copy, model, request, auto_yes=True, mode=mode,
+                                         max_fix_attempts=max_fix_attempts)
+            except LLMError as exc:
+                console.print(f"[red]Model call failed:[/] {escape(str(exc))}")
+                outcome = EditOutcome(False, f"model call failed: {exc}")
+            if outcome.applied:
+                result = cmp.run_check(check, copy.root, timeout)
+                console.print(f"check: [{'green' if result.status == 'pass' else 'red'}]{result.status}[/]"
+                              f" ({escape(result.detail or '')})")
+            else:
+                result = cmp.CheckResult("not run", "edit was not applied")
+            rows.append(cmp.make_row(mode, outcome.applied, outcome.reason, result, outcome.results))
+    return rows
+
+
+def compare_table(rows: list[dict], model: str) -> Table:
+    table = Table(title=f"whole-file vs diff  ({model})")
+    table.add_column("mode", no_wrap=True)
+    table.add_column("edit applied")
+    table.add_column("check", no_wrap=True)
+    for col in ("output\ntokens", "input\ntokens", "elapsed\ns", "attempts", "cost"):
+        table.add_column(col, justify="right")
+    colors = {"pass": "green", "fail": "red", "not run": "yellow"}
+    for row in rows:
+        applied = "[green]yes[/]" if row["applied"] else f"[red]no[/] ({escape(cmp.short_reason(row['reason']))})"
+        table.add_row(
+            row["mode"],
+            applied,
+            f"[{colors[row['check']]}]{row['check']}[/]",
+            cmp.show(row["output_tokens"]),
+            cmp.show(row["input_tokens"]),
+            cmp.show(row["elapsed_s"], "{:.2f}"),
+            cmp.show(row["attempts"]),
+            cmp.show(row["cost_usd"], "${:.6f}"),
+        )
+    return table
 
 
 # ---------------------------------------------------------------- commands
@@ -237,6 +387,7 @@ def chat(
     model: Optional[str] = ModelOpt,
     yes: bool = YesOpt,
     mode: Optional[str] = ModeOpt,
+    max_fix_attempts: int = FixOpt,
 ) -> None:
     """Start an interactive session in a workspace folder."""
     settings, client, ws, model_id = open_session(workspace, model)
@@ -273,7 +424,7 @@ def chat(
             console.print(f"Unknown command {line}. Type /help.")
         else:
             try:
-                handle_request(client, ws, model_id, line, yes, edit_mode)
+                handle_request(client, ws, model_id, line, yes, edit_mode, max_fix_attempts)
             except LLMError as exc:
                 console.print(f"[red]Model call failed:[/] {exc}")
     console.print(f"Bye from {NAME}!")
@@ -286,16 +437,34 @@ def ask(
     model: Optional[str] = ModelOpt,
     yes: bool = YesOpt,
     mode: Optional[str] = ModeOpt,
+    max_fix_attempts: int = FixOpt,
 ) -> None:
     """Send a single request and exit (handy for scripted comparisons)."""
     _, client, ws, model_id = open_session(workspace, model)
     edit_mode = pick_mode(ws, mode)
     banner(ws, model_id, edit_mode)
     try:
-        handle_request(client, ws, model_id, request, yes, edit_mode)
+        handle_request(client, ws, model_id, request, yes, edit_mode, max_fix_attempts)
     except LLMError as exc:
         console.print(f"[red]Model call failed:[/] {exc}")
         raise typer.Exit(1)
+
+
+@app.command(name="compare")
+def compare_cmd(
+    request: str = typer.Argument(..., help="The change to make, sent once per edit mode."),
+    check: str = typer.Option(..., "--check", help='Command run in each copy after the edit, e.g. "python -m pytest -q". Passes on exit code 0.'),
+    workspace: Path = WorkspaceOpt,
+    model: Optional[str] = ModelOpt,
+    timeout: float = typer.Option(30, "--timeout", min=1, help="Seconds before the check command is stopped."),
+    max_fix_attempts: int = FixOpt,
+) -> None:
+    """Measure whole-file editing against diff editing on the same request (real workspace untouched)."""
+    _, client, ws, model_id = open_session(workspace, model)
+    rows = run_compare(client, ws, model_id, request, check, timeout, max_fix_attempts)
+    console.print(compare_table(rows, model_id))
+    path = cmp.save_rows(rows, model_id, request)
+    console.print(f"[dim]saved to {path}[/]")
 
 
 @app.command()
@@ -347,7 +516,7 @@ def models(
 def main(ctx: typer.Context) -> None:
     """my_buddy: a terminal coding assistant."""
     if ctx.invoked_subcommand is None:
-        ctx.invoke(chat, workspace=Path("."), model=None, yes=False, mode=None)
+        ctx.invoke(chat, workspace=Path("."), model=None, yes=False, mode=None, max_fix_attempts=1)
 
 
 if __name__ == "__main__":
