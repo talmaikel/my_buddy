@@ -25,7 +25,7 @@ from rich.prompt import Confirm, Prompt
 from rich.syntax import Syntax
 from rich.table import Table
 
-from my_buddy import NAME, __version__, agent, compare as cmp, diff_edit, whole_file
+from my_buddy import NAME, __version__, agent, compare as cmp, diff_edit, tracing, whole_file
 from my_buddy.config import Settings, data_dir
 from my_buddy.llm import ChatResult, LLMError, OpenRouterClient
 from my_buddy.workspace import Workspace, WorkspaceError
@@ -355,6 +355,8 @@ def open_session(workspace_path: Path, model: Optional[str]) -> tuple[Settings, 
     except (WorkspaceError, LLMError) as exc:
         console.print(f"[red]{exc}[/]")
         raise typer.Exit(1)
+    if tracing.init():  # after Settings.load(), which reads .env
+        console.print("[dim]tracing agent runs to Respan[/]")
     return settings, client, workspace, pick_model(settings, model)
 
 
@@ -438,47 +440,50 @@ def chat(
     edit_mode = pick_mode(ws, mode)
     banner(ws, model_id, edit_mode, max_calls)
     auto_apply = yes or auto
-    while True:
-        try:
-            line = Prompt.ask(f"[bold magenta]{NAME}[/]").strip()
-        except (EOFError, KeyboardInterrupt):
-            console.print()
-            break
-        if not line:
-            continue
-        if line in ("/exit", "/quit"):
-            break
-        if line == "/help":
-            console.print(HELP_TEXT)
-        elif line == "/files":
-            console.print("\n".join(ws.list_files()) or "(workspace is empty)")
-        elif line == "/mode" or line.startswith("/mode "):
-            arg = line[len("/mode"):].strip()
-            if not arg:
-                console.print(f"mode: [yellow]{edit_mode}[/]  (use /mode agent, whole or diff)")
-            elif arg in MODES:
-                edit_mode = arg
-                console.print(f"mode: [yellow]{edit_mode}[/]")
-            else:
-                console.print(f"Unknown mode {arg!r}. Use one of: {', '.join(MODES)}.")
-        elif line == "/auto" or line.startswith("/auto "):
-            arg = line[len("/auto"):].strip()
-            if arg in ("on", "off"):
-                auto_apply = arg == "on"
-            elif arg:
-                console.print("Use /auto on or /auto off.")
-            console.print(f"auto: [yellow]{'on' if auto_apply else 'off'}[/]")
-        elif line.startswith("/model"):
-            arg = line[len("/model"):].strip()
-            model_id = arg or pick_model(Settings(api_key=None, default_model=None, models=settings.models), None)
-            console.print(f"model: [green]{model_id}[/]")
-        elif line.startswith("/"):
-            console.print(f"Unknown command {line}. Type /help.")
-        else:
+    try:
+        while True:
             try:
-                handle_request(client, ws, model_id, line, auto_apply, edit_mode, max_fix_attempts, max_calls)
-            except LLMError as exc:
-                console.print(f"[red]Model call failed:[/] {exc}")
+                line = Prompt.ask(f"[bold magenta]{NAME}[/]").strip()
+            except (EOFError, KeyboardInterrupt):
+                console.print()
+                break
+            if not line:
+                continue
+            if line in ("/exit", "/quit"):
+                break
+            if line == "/help":
+                console.print(HELP_TEXT)
+            elif line == "/files":
+                console.print("\n".join(ws.list_files()) or "(workspace is empty)")
+            elif line == "/mode" or line.startswith("/mode "):
+                arg = line[len("/mode"):].strip()
+                if not arg:
+                    console.print(f"mode: [yellow]{edit_mode}[/]  (use /mode agent, whole or diff)")
+                elif arg in MODES:
+                    edit_mode = arg
+                    console.print(f"mode: [yellow]{edit_mode}[/]")
+                else:
+                    console.print(f"Unknown mode {arg!r}. Use one of: {', '.join(MODES)}.")
+            elif line == "/auto" or line.startswith("/auto "):
+                arg = line[len("/auto"):].strip()
+                if arg in ("on", "off"):
+                    auto_apply = arg == "on"
+                elif arg:
+                    console.print("Use /auto on or /auto off.")
+                console.print(f"auto: [yellow]{'on' if auto_apply else 'off'}[/]")
+            elif line.startswith("/model"):
+                arg = line[len("/model"):].strip()
+                model_id = arg or pick_model(Settings(api_key=None, default_model=None, models=settings.models), None)
+                console.print(f"model: [green]{model_id}[/]")
+            elif line.startswith("/"):
+                console.print(f"Unknown command {line}. Type /help.")
+            else:
+                try:
+                    handle_request(client, ws, model_id, line, auto_apply, edit_mode, max_fix_attempts, max_calls)
+                except LLMError as exc:
+                    console.print(f"[red]Model call failed:[/] {exc}")
+    finally:
+        tracing.flush()
     console.print(f"Bye from {NAME}!")
 
 
@@ -503,6 +508,8 @@ def ask(
     except LLMError as exc:
         console.print(f"[red]Model call failed:[/] {exc}")
         raise typer.Exit(1)
+    finally:
+        tracing.flush()
     if (outcome.reason or "").startswith("model error:"):
         raise typer.Exit(1)
 

@@ -23,6 +23,8 @@ pip install -e ".[dev]"
 cp .env.example .env        # then put your OpenRouter key in .env
 ```
 
+Python 3.11 or newer is required.
+
 ## Usage
 
 ```bash
@@ -92,6 +94,21 @@ number, outcome and error).
    (model calls: 1, plus diff-mode fix attempts) and cost. Missing values show as `unavailable`.
 5. The rows are appended to `.my_buddy/compare.jsonl` with a timestamp, the model, the request,
    the full failure reason and the check's exit detail.
+
+## Tracing with Respan (optional)
+
+Set `RESPAN_API_KEY` in `.env` to see agent runs in [Respan](https://respan.ai). Model calls still go
+straight to OpenRouter; Respan only receives the trace:
+
+```
+agent_run (workflow)          request, stop reason, files changed
+└─ model_call (task)          model ID, token counts, messages sent, reply
+   └─ read_file (tool)        arguments, result sent back to the model
+```
+
+The trace holds your request and the content of files the model read. The values of
+`OPENROUTER_API_KEY` and `RESPAN_API_KEY`, and strings that look like `sk-...` keys, are replaced
+with `[redacted]`. Only agent mode is traced. Without the key, tracing is off.
 
 ## Running the harness tests
 
