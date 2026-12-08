@@ -50,7 +50,7 @@ Inside a session: `/help`, `/files`, `/model [ID]`, `/mode [agent|whole|diff]`, 
 files, `whole` when it is empty). The current mode is shown in the banner.
 
 - `agent`: the model gets the file names only and works through native tool calls,
-  `read_file(path)` and `apply_diff(patch)`, until it answers in plain text or reaches
+  `read_file(path)`, `apply_diff(patch)` and `run_tests()`, until it answers in plain text or reaches
   `--max-calls` (default 10). A patch goes through the same checks and repair as `diff` mode, and
   the model must have read every existing file it changes. Each patch is shown and confirmed unless
   `--auto` (or `--yes`, or `/auto on`) is set. Tool errors go back to the model. It needs a model
@@ -94,6 +94,24 @@ number, outcome and error).
    (model calls: 1, plus diff-mode fix attempts) and cost. Missing values show as `unavailable`.
 5. The rows are appended to `.my_buddy/compare.jsonl` with a timestamp, the model, the request,
    the full failure reason and the check's exit detail.
+
+### Testing edits (agent mode)
+
+After every applied patch, `my_buddy` runs `python -m pytest -q` on the workspace and prints the
+command, how many tests passed and failed, and each failing test with its error. The output and
+exit status go back to the model, which can fix the program; the tests then run again. An edit is
+reported as verified only if the last run passed.
+
+- The model cannot change files under `tests/`, `conftest.py` or pytest settings files, in the
+  first edit or in a repair. Use `--mode diff` to have a model write tests.
+- If no tests ran, the command could not run or it timed out, `my_buddy` prints
+  `edit unverified: <reason>`. The timeout is `--test-timeout` (seconds, default 60).
+- Tests run in Docker (`sandbox/Dockerfile`, image `my_buddy-sandbox`, built automatically the
+  first time, which needs network). Each run is `docker run --rm --network none` on a temporary
+  copy of the workspace, without `.env*` files or any of your environment variables. Only the
+  standard library and pytest are installed there. pytest also gets `--junitxml`, which is how
+  results are counted.
+- `ask` exits with status 1 if the tests failed.
 
 ## Tracing with Respan (optional)
 

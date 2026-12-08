@@ -1,6 +1,6 @@
 """Command-line interface for my_buddy.
 
-    my_buddy chat  [--workspace PATH] [--model ID] [--mode agent|whole|diff] [--max-calls N] [--auto]
+    my_buddy chat  [--workspace PATH] [--model ID] [--mode agent|whole|diff] [--max-calls N] [--auto] [--test-timeout S]
                                                      interactive session (default)
     my_buddy ask   "request" [--workspace PATH] ...                     one request, then exit
     my_buddy compare "request" --check "COMMAND" ...  whole-file vs diff editing on temporary copies
@@ -25,7 +25,7 @@ from rich.prompt import Confirm, Prompt
 from rich.syntax import Syntax
 from rich.table import Table
 
-from my_buddy import NAME, __version__, agent, compare as cmp, diff_edit, tracing, whole_file
+from my_buddy import NAME, __version__, agent, compare as cmp, diff_edit, sandbox, tracing, whole_file
 from my_buddy.config import Settings, data_dir
 from my_buddy.llm import ChatResult, LLMError, OpenRouterClient
 from my_buddy.workspace import Workspace, WorkspaceError
@@ -53,6 +53,9 @@ ModeOpt = typer.Option(
 )
 MaxCallsOpt = typer.Option(10, "--max-calls", min=1, help="Agent mode: most model calls for one request.")
 AutoOpt = typer.Option(False, "--auto", help="Apply patches without asking.")
+TestTimeoutOpt = typer.Option(
+    sandbox.DEFAULT_TIMEOUT_S, "--test-timeout", min=1, help="Agent mode: seconds before a test run is stopped.",
+)
 
 MODES = ("agent", "whole", "diff")
 COMPARE_MODES = ("whole", "diff")
@@ -72,7 +75,8 @@ class EditOutcome:
 
 # ---------------------------------------------------------------- helpers
 
-def banner(workspace: Workspace, model: str, mode: str = "whole", max_calls: int = 10) -> None:
+def banner(workspace: Workspace, model: str, mode: str = "whole", max_calls: int = 10,
+           test_timeout: float = sandbox.DEFAULT_TIMEOUT_S) -> None:
     console.print(
         Panel.fit(
             f"[bold magenta]{NAME}[/] v{__version__}  -  your terminal coding buddy\n"
@@ -80,6 +84,7 @@ def banner(workspace: Workspace, model: str, mode: str = "whole", max_calls: int
             f"model:     [green]{model}[/]\n"
             f"mode:      [yellow]{mode}[/]\n"
             f"max calls: {max_calls}\n"
+            f"test timeout: {test_timeout:g}s\n"
             "type a request, or /help for commands",
             border_style="magenta",
         )
@@ -184,10 +189,11 @@ def call_model(
 def handle_request(
     client: OpenRouterClient, workspace: Workspace, model: str, request: str, auto_yes: bool,
     mode: str = "whole", max_fix_attempts: int = 1, max_calls: int = 10,
+    test_timeout: float = sandbox.DEFAULT_TIMEOUT_S,
 ) -> EditOutcome:
     """Send one request in the chosen edit mode."""
     if mode == "agent":
-        return handle_agent_request(client, workspace, model, request, auto_yes, max_calls)
+        return handle_agent_request(client, workspace, model, request, auto_yes, max_calls, test_timeout)
     if mode == "diff":
         return handle_diff_request(client, workspace, model, request, auto_yes, max_fix_attempts)
     return handle_whole_file_request(client, workspace, model, request, auto_yes)
@@ -195,18 +201,20 @@ def handle_request(
 
 def handle_agent_request(
     client: OpenRouterClient, workspace: Workspace, model: str, request: str, auto: bool,
-    max_calls: int = 10,
+    max_calls: int = 10, test_timeout: float = sandbox.DEFAULT_TIMEOUT_S,
 ) -> EditOutcome:
     """Milestone 3 flow: the model reads and patches files with tool calls."""
     def log(result: ChatResult, call: int) -> None:
         names = [(c.get("function") or {}).get("name") for c in result.tool_calls]
         log_call(result, request, "agent", call=call, tool_calls=names)
 
-    run = agent.run_agent(client, workspace, model, request, console, auto, max_calls, on_call=log)
+    run = agent.run_agent(client, workspace, model, request, console, auto, max_calls, on_call=log,
+                          test_timeout=test_timeout)
     if run.final_message:
         console.print(Panel(escape(run.final_message), title="model notes", border_style="dim"))
     if run.files_changed:
-        console.print(f"[green]changed:[/] {escape(', '.join(run.files_changed))}")
+        console.print(f"changed: {escape(', '.join(run.files_changed))}")
+        print_verdict(run.tests)
     else:
         console.print("No files were changed.")
     if _NO_TOOL_SUPPORT.search(run.stop_reason):
@@ -220,7 +228,18 @@ def handle_agent_request(
     else:
         console.print("[dim]output tokens=unavailable  input tokens=unavailable  "
                       "time=unavailable  cost=unavailable[/]")
-    return EditOutcome(bool(run.files_changed), run.stop_reason, run.results)
+    failed = bool(run.files_changed) and run.tests.status == sandbox.FAILED
+    return EditOutcome(bool(run.files_changed), "tests failed" if failed else run.stop_reason, run.results)
+
+
+def print_verdict(tests: sandbox.SuiteResult) -> None:
+    """Whether the edit is verified. Only a passing test run counts as success."""
+    if tests.status == sandbox.PASSED:
+        console.print(f"[green]edit verified: {tests.passed} test(s) passed[/]")
+    elif tests.status == sandbox.FAILED:
+        console.print(f"[red]edit failed the tests: {tests.failed} failed, {tests.passed} passed[/]")
+    else:
+        console.print(f"[yellow]{escape(tests.summary)}[/]")
 
 
 def handle_whole_file_request(
@@ -434,11 +453,12 @@ def chat(
     max_fix_attempts: int = FixOpt,
     max_calls: int = MaxCallsOpt,
     auto: bool = AutoOpt,
+    test_timeout: float = TestTimeoutOpt,
 ) -> None:
     """Start an interactive session in a workspace folder."""
     settings, client, ws, model_id = open_session(workspace, model)
     edit_mode = pick_mode(ws, mode)
-    banner(ws, model_id, edit_mode, max_calls)
+    banner(ws, model_id, edit_mode, max_calls, test_timeout)
     auto_apply = yes or auto
     try:
         while True:
@@ -479,7 +499,8 @@ def chat(
                 console.print(f"Unknown command {line}. Type /help.")
             else:
                 try:
-                    handle_request(client, ws, model_id, line, auto_apply, edit_mode, max_fix_attempts, max_calls)
+                    handle_request(client, ws, model_id, line, auto_apply, edit_mode, max_fix_attempts, max_calls,
+                                       test_timeout)
                 except LLMError as exc:
                     console.print(f"[red]Model call failed:[/] {exc}")
     finally:
@@ -497,20 +518,21 @@ def ask(
     max_fix_attempts: int = FixOpt,
     max_calls: int = MaxCallsOpt,
     auto: bool = AutoOpt,
+    test_timeout: float = TestTimeoutOpt,
 ) -> None:
     """Send a single request and exit (handy for scripted comparisons)."""
     _, client, ws, model_id = open_session(workspace, model)
     edit_mode = pick_mode(ws, mode)
-    banner(ws, model_id, edit_mode, max_calls)
+    banner(ws, model_id, edit_mode, max_calls, test_timeout)
     try:
         outcome = handle_request(client, ws, model_id, request, yes or auto, edit_mode, max_fix_attempts,
-                                 max_calls)
+                                 max_calls, test_timeout)
     except LLMError as exc:
         console.print(f"[red]Model call failed:[/] {exc}")
         raise typer.Exit(1)
     finally:
         tracing.flush()
-    if (outcome.reason or "").startswith("model error:"):
+    if (outcome.reason or "").startswith(("model error:", "tests failed")):
         raise typer.Exit(1)
 
 
@@ -581,7 +603,7 @@ def main(ctx: typer.Context) -> None:
     """my_buddy: a terminal coding assistant."""
     if ctx.invoked_subcommand is None:
         ctx.invoke(chat, workspace=Path("."), model=None, yes=False, mode=None, max_fix_attempts=1,
-                   max_calls=10, auto=False)
+                   max_calls=10, auto=False, test_timeout=sandbox.DEFAULT_TIMEOUT_S)
 
 
 if __name__ == "__main__":

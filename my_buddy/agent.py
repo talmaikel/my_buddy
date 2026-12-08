@@ -9,16 +9,17 @@ from typing import Callable, Optional
 from rich.console import Console
 from rich.markup import escape
 
-from my_buddy import NAME, tools, tracing
+from my_buddy import NAME, sandbox, tools, tracing
 from my_buddy.llm import ChatResult, LLMError, OpenRouterClient
 from my_buddy.workspace import Workspace
 
 SYSTEM_PROMPT = """You are my_buddy, a careful coding assistant working inside a project folder (the workspace).
 Write clean, runnable Python 3 code that uses only the standard library unless told otherwise.
 
-You work through two tools:
+You work through three tools:
 - read_file(path): returns the content of a file.
 - apply_diff(patch): applies a unified diff. Either every file in it changes or none does.
+- run_tests(): runs the project's tests and returns the output and exit status.
 
 Rules:
 - Read a file with read_file before you edit it.
@@ -27,6 +28,10 @@ Rules:
   unchanged context copied exactly from the file.
 - If a tool returns "error: ...", fix the cause and try again. If the user rejected a patch,
   do not send the same patch again.
+- The tests run automatically after every applied patch and the result is in the tool reply. If a
+  test fails, fix the program. You cannot change files under tests/ or the test configuration.
+- If the reply says "edit unverified", the tests could not check the edit. Say so; do not claim
+  that the tests passed.
 - When you are done, reply in plain text without tool calls and say briefly what you did.
 """
 
@@ -50,6 +55,7 @@ class AgentResult:
     files_changed: list[str] = field(default_factory=list)
     final_message: str = ""
     results: list[ChatResult] = field(default_factory=list)  # one per successful call, for totals
+    tests: Optional[sandbox.SuiteResult] = None  # last test run, for the files as they are now
 
 
 def build_messages(workspace: Workspace, request: str) -> list[dict]:
@@ -70,7 +76,9 @@ def _short(text: str, limit: int = 80) -> str:
 def _record(name: str, arguments_json: str, output: str) -> ToolCallRecord:
     try:
         arguments = json.loads(arguments_json)
-        if name == "read_file":
+        if name == "run_tests":
+            args = ""
+        elif name == "read_file":
             args = _short(arguments["path"])
         else:
             args = f"{len(arguments['patch'].splitlines())}-line patch"
@@ -80,6 +88,8 @@ def _record(name: str, arguments_json: str, output: str) -> ToolCallRecord:
         result = f"{len(output.splitlines())} lines"
     else:
         result = _short(output, 160)
+    if name == "apply_diff" and not output.startswith("error: "):
+        result = " | ".join(output.splitlines()[:2])  # what was patched and how the tests went
     return ToolCallRecord(name, args, result)
 
 
@@ -116,6 +126,8 @@ def run_agent(
     auto: bool = False,
     max_calls: int = 10,
     on_call: Optional[Callable[[ChatResult, int], None]] = None,
+    test_timeout: float = sandbox.DEFAULT_TIMEOUT_S,
+    test_runner: Optional[Callable] = None,
 ) -> AgentResult:
     """Call the model, run the tools it asks for, and repeat until it answers in plain text.
 
@@ -123,7 +135,7 @@ def run_agent(
     When tracing is on, the run is one workflow span, each model call a task span, and each tool
     call a tool span under the model call that requested it.
     """
-    ctx = tools.ToolContext(workspace, console, auto)
+    ctx = tools.ToolContext(workspace, console, auto, test_timeout=test_timeout, test_runner=test_runner)
     messages = build_messages(workspace, request)
     run = AgentResult(LIMIT_REACHED, 0, max_calls, files_changed=ctx.files_changed)
 
@@ -165,10 +177,12 @@ def run_agent(
             )
             if reply is None or not reply.tool_calls:
                 break
+        run.tests = ctx.last_tests
         return run
 
     return tracing.traced(
         tracing.workflow, "agent_run", loop, span_input=request,
         output=lambda r: {"stopped": r.stop_reason, "model_calls": r.model_calls,
-                          "files_changed": r.files_changed, "final_message": r.final_message},
+                          "files_changed": r.files_changed, "final_message": r.final_message,
+                          "tests": None if r.tests is None else r.tests.summary},
     )
