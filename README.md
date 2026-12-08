@@ -30,21 +30,29 @@ my_buddy chat --workspace workspace            # interactive session, asks for a
 my_buddy chat -w workspace -m openai/gpt-4o-mini
 my_buddy ask "add a --servings option" -w workspace -m openai/gpt-4o-mini
 my_buddy ask "round the results" -w workspace --mode diff
+my_buddy ask "round the results" -w workspace --max-calls 5 --auto   # agent mode, no prompts
 my_buddy chat -w workspace --mode whole
 my_buddy compare "round the results" -w workspace -m openai/gpt-4o-mini \
     --check "python -m pytest -q" --timeout 30  # whole-file vs diff on the same change
 my_buddy models                                 # cheapest tool-capable models on OpenRouter
-my_buddy models google/gemini-2.5-flash         # check one model's price and tool support
+my_buddy models openai/gpt-4o-mini              # check one model's price and tool support
 my_buddy --help
 ```
 
-Inside a session: `/help`, `/files`, `/model [ID]`, `/mode [whole|diff]`, `/exit`.
+Inside a session: `/help`, `/files`, `/model [ID]`, `/mode [agent|whole|diff]`, `/auto on|off`,
+`/exit`.
 
 ### Edit modes
 
-`--mode` picks how the model sends its changes (default: `diff` when the workspace already has
+`--mode` picks how the model sends its changes (default: `agent` when the workspace already has
 files, `whole` when it is empty). The current mode is shown in the banner.
 
+- `agent`: the model gets the file names only and works through native tool calls,
+  `read_file(path)` and `apply_diff(patch)`, until it answers in plain text or reaches
+  `--max-calls` (default 10). A patch goes through the same checks and repair as `diff` mode, and
+  the model must have read every existing file it changes. Each patch is shown and confirmed unless
+  `--auto` (or `--yes`, or `/auto on`) is set. Tool errors go back to the model. It needs a model
+  that supports tools (`my_buddy models`).
 - `whole`: the model returns the complete content of every file it creates or changes.
 - `diff`: the model returns one unified diff (git style, 3 lines of context). It is shown with
   colors before you confirm. Before anything is written, `my_buddy` checks that every path stays
@@ -62,7 +70,7 @@ files, `whole` when it is empty). The current mode is shown in the banner.
   Diff mode needs `git` installed; the workspace does not have to be a repo.
 
 Every request prints output tokens, input tokens, elapsed time (including retries) and cost
-when OpenRouter reports it; in diff mode these are totals over all model calls, with the number
+when OpenRouter reports it; in agent and diff mode these are totals over all model calls, with the number
 of calls. Every model call is appended to `.my_buddy/runs.jsonl` (in diff mode with its call
 number, outcome and error).
 

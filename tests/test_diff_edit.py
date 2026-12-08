@@ -145,7 +145,7 @@ def test_workspace_inside_a_parent_git_repo(tmp_path, logged):
 def test_default_mode_depends_on_workspace(tmp_path):
     assert cli.pick_mode(Workspace(tmp_path), None) == "whole"
     (tmp_path / "recipe.py").write_text(ORIGINAL)
-    assert cli.pick_mode(Workspace(tmp_path), None) == "diff"
+    assert cli.pick_mode(Workspace(tmp_path), None) == "agent"
     assert cli.pick_mode(Workspace(tmp_path), "whole") == "whole"
 
 

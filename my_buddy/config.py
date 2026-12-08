@@ -14,7 +14,6 @@ OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 # Prices and availability change: run `my_buddy models` to check the live list.
 DEFAULT_MODELS = [
     "openai/gpt-4o-mini",
-    "google/gemini-2.5-flash",
     "qwen/qwen3-coder",
     "deepseek/deepseek-chat-v3.1",
 ]

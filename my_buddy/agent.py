@@ -1,0 +1,131 @@
+"""Agent mode: the model reads and edits files through tool calls until it is done."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from typing import Callable, Optional
+
+from rich.console import Console
+from rich.markup import escape
+
+from my_buddy import NAME, tools
+from my_buddy.llm import ChatResult, LLMError, OpenRouterClient
+from my_buddy.workspace import Workspace
+
+SYSTEM_PROMPT = """You are my_buddy, a careful coding assistant working inside a project folder (the workspace).
+Write clean, runnable Python 3 code that uses only the standard library unless told otherwise.
+
+You work through two tools:
+- read_file(path): returns the content of a file.
+- apply_diff(patch): applies a unified diff. Either every file in it changes or none does.
+
+Rules:
+- Read a file with read_file before you edit it.
+- Every edit must be a unified diff sent to apply_diff: "--- a/<path>" and "+++ b/<path>" headers
+  ("--- /dev/null" for a new file), "@@ -start,count +start,count @@" hunks and 3 lines of
+  unchanged context copied exactly from the file.
+- If a tool returns "error: ...", fix the cause and try again. If the user rejected a patch,
+  do not send the same patch again.
+- When you are done, reply in plain text without tool calls and say briefly what you did.
+"""
+
+FINISHED = "model finished"
+LIMIT_REACHED = "call limit reached"
+
+
+@dataclass
+class ToolCallRecord:
+    name: str
+    args: str  # short form, for display
+    result: str  # short form, for display
+
+
+@dataclass
+class AgentResult:
+    stop_reason: str
+    model_calls: int
+    limit: int
+    tool_calls: list[ToolCallRecord] = field(default_factory=list)
+    files_changed: list[str] = field(default_factory=list)
+    final_message: str = ""
+    results: list[ChatResult] = field(default_factory=list)  # one per successful call, for totals
+
+
+def build_messages(workspace: Workspace, request: str) -> list[dict]:
+    """System prompt + the request and the names (not the contents) of the workspace files."""
+    files = workspace.list_files()
+    listing = "Files in the workspace:\n" + "\n".join(files) if files else "The workspace is empty."
+    return [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "user", "content": f"{listing}\n\nDeveloper request:\n{request}"},
+    ]
+
+
+def _short(text: str, limit: int = 80) -> str:
+    line = (text.strip().splitlines() or [""])[0]
+    return line if len(line) <= limit else line[: limit - 1] + "…"
+
+
+def _record(name: str, arguments_json: str, output: str) -> ToolCallRecord:
+    try:
+        arguments = json.loads(arguments_json)
+        if name == "read_file":
+            args = _short(arguments["path"])
+        else:
+            args = f"{len(arguments['patch'].splitlines())}-line patch"
+    except (TypeError, ValueError, KeyError, AttributeError):
+        args = _short(str(arguments_json))
+    if name == "read_file" and not output.startswith("error: "):
+        result = f"{len(output.splitlines())} lines"
+    else:
+        result = _short(output, 160)
+    return ToolCallRecord(name, args, result)
+
+
+def run_agent(
+    client: OpenRouterClient,
+    workspace: Workspace,
+    model: str,
+    request: str,
+    console: Console,
+    auto: bool = False,
+    max_calls: int = 10,
+    on_call: Optional[Callable[[ChatResult, int], None]] = None,
+) -> AgentResult:
+    """Call the model, run the tools it asks for, and repeat until it answers in plain text.
+
+    Never makes more than `max_calls` model calls. `on_call` is run after each reply.
+    """
+    ctx = tools.ToolContext(workspace, console, auto)
+    messages = build_messages(workspace, request)
+    run = AgentResult(LIMIT_REACHED, 0, max_calls, files_changed=ctx.files_changed)
+
+    while run.model_calls < max_calls:
+        run.model_calls += 1
+        try:
+            with console.status(f"[magenta]{NAME}[/] is thinking with {model} ..."):
+                reply = client.chat(model, messages, tools=tools.TOOLS)
+        except LLMError as exc:
+            run.stop_reason = f"model error: {exc}"
+            break
+        run.results.append(reply)
+        if on_call:
+            on_call(reply, run.model_calls)
+
+        if not reply.tool_calls:
+            run.stop_reason = FINISHED
+            run.final_message = reply.content
+            break
+
+        messages.append(reply.message)
+        for call in reply.tool_calls:
+            function = call.get("function") or {}
+            name, arguments = function.get("name", ""), function.get("arguments", "")
+            output = tools.run_tool(name, arguments, ctx)
+            record = _record(name, arguments, output)
+            run.tool_calls.append(record)
+            console.print(f"[cyan]tool:[/] {escape(f'{record.name}({record.args}) → {record.result}')}")
+            messages.append({"role": "tool", "tool_call_id": call.get("id"), "content": output})
+
+    return run

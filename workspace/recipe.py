@@ -54,6 +54,7 @@ def main():
     parser.add_argument('--servings', type=int, default=None, help='Number of servings to scale to')
     parser.add_argument('--metric', action='store_true', help='Convert measurements to metric (ml)')
     parser.add_argument('--sort', action='store_true', help='Sort ingredients alphabetically by name')
+    parser.add_argument('--count', action='store_true', help='Print only the number of ingredients')
     
     args = parser.parse_args()
     
@@ -67,7 +68,10 @@ def main():
     
     scaled_ingredients = scale_ingredients(recipe['ingredients'], original_servings, target_servings, args.metric)
     
-    print_recipe(recipe, target_servings, scaled_ingredients)
+    if args.count:
+        print(len(scaled_ingredients))
+    else:
+        print_recipe(recipe, target_servings, scaled_ingredients)
 
 if __name__ == '__main__':
     main()

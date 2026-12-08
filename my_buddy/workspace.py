@@ -33,7 +33,8 @@ class Workspace:
         if full != self.root and self.root not in full.parents:
             raise WorkspaceError(f"path escapes the workspace: {rel_path}")
         rel_parts = full.relative_to(self.root).parts
-        if any(part in IGNORED_DIRS for part in rel_parts) or full.name in IGNORED_FILES:
+        # Compared in lower case: on case-insensitive disks ".ENV" opens ".env".
+        if any(part.lower() in IGNORED_DIRS for part in rel_parts) or full.name.lower() in IGNORED_FILES:
             raise WorkspaceError(f"path is not accessible: {rel_path}")
         return full
 

@@ -1,6 +1,6 @@
 """Command-line interface for my_buddy.
 
-    my_buddy chat  [--workspace PATH] [--model ID] [--mode whole|diff] [--max-fix-attempts N]
+    my_buddy chat  [--workspace PATH] [--model ID] [--mode agent|whole|diff] [--max-calls N] [--auto]
                                                      interactive session (default)
     my_buddy ask   "request" [--workspace PATH] ...                     one request, then exit
     my_buddy compare "request" --check "COMMAND" ...  whole-file vs diff editing on temporary copies
@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import json
+import re
 import tempfile
 import time
 from dataclasses import dataclass, field
@@ -24,7 +25,7 @@ from rich.prompt import Confirm, Prompt
 from rich.syntax import Syntax
 from rich.table import Table
 
-from my_buddy import NAME, __version__, compare as cmp, diff_edit, whole_file
+from my_buddy import NAME, __version__, agent, compare as cmp, diff_edit, whole_file
 from my_buddy.config import Settings, data_dir
 from my_buddy.llm import ChatResult, LLMError, OpenRouterClient
 from my_buddy.workspace import Workspace, WorkspaceError
@@ -46,11 +47,18 @@ FixOpt = typer.Option(
     help="Diff mode: how many times the model may fix a patch that failed, after seeing the error.",
 )
 ModeOpt = typer.Option(
-    None, "--mode", help="Edit mode: 'whole' (model returns whole files) or 'diff' (model returns a unified diff). "
-    "Default: diff when the workspace already has files, whole when it is empty.",
+    None, "--mode", help="Edit mode: 'agent' (model reads and patches files with tool calls), 'whole' (model "
+    "returns whole files) or 'diff' (model returns a unified diff). "
+    "Default: agent when the workspace already has files, whole when it is empty.",
 )
+MaxCallsOpt = typer.Option(10, "--max-calls", min=1, help="Agent mode: most model calls for one request.")
+AutoOpt = typer.Option(False, "--auto", help="Apply patches without asking.")
 
-MODES = ("whole", "diff")
+MODES = ("agent", "whole", "diff")
+COMPARE_MODES = ("whole", "diff")
+
+# How OpenRouter words "this model cannot take tools".
+_NO_TOOL_SUPPORT = re.compile(r"support[^.\"]*\btool|\btools?\b[^.\"]*not supported", re.IGNORECASE)
 
 
 @dataclass
@@ -64,13 +72,14 @@ class EditOutcome:
 
 # ---------------------------------------------------------------- helpers
 
-def banner(workspace: Workspace, model: str, mode: str = "whole") -> None:
+def banner(workspace: Workspace, model: str, mode: str = "whole", max_calls: int = 10) -> None:
     console.print(
         Panel.fit(
             f"[bold magenta]{NAME}[/] v{__version__}  -  your terminal coding buddy\n"
             f"workspace: [cyan]{workspace.root}[/]\n"
             f"model:     [green]{model}[/]\n"
             f"mode:      [yellow]{mode}[/]\n"
+            f"max calls: {max_calls}\n"
             "type a request, or /help for commands",
             border_style="magenta",
         )
@@ -78,9 +87,9 @@ def banner(workspace: Workspace, model: str, mode: str = "whole") -> None:
 
 
 def pick_mode(workspace: Workspace, given: Optional[str]) -> str:
-    """Use the given mode, or default to diff for an existing project and whole for an empty one."""
+    """Use the given mode, or default to agent for an existing project and whole for an empty one."""
     if given is None:
-        return "diff" if workspace.list_files() else "whole"
+        return "agent" if workspace.list_files() else "whole"
     if given not in MODES:
         console.print(f"[red]Unknown mode {given!r}. Use one of: {', '.join(MODES)}.[/]")
         raise typer.Exit(2)
@@ -174,12 +183,44 @@ def call_model(
 
 def handle_request(
     client: OpenRouterClient, workspace: Workspace, model: str, request: str, auto_yes: bool,
-    mode: str = "whole", max_fix_attempts: int = 1,
+    mode: str = "whole", max_fix_attempts: int = 1, max_calls: int = 10,
 ) -> EditOutcome:
     """Send one request in the chosen edit mode."""
+    if mode == "agent":
+        return handle_agent_request(client, workspace, model, request, auto_yes, max_calls)
     if mode == "diff":
         return handle_diff_request(client, workspace, model, request, auto_yes, max_fix_attempts)
     return handle_whole_file_request(client, workspace, model, request, auto_yes)
+
+
+def handle_agent_request(
+    client: OpenRouterClient, workspace: Workspace, model: str, request: str, auto: bool,
+    max_calls: int = 10,
+) -> EditOutcome:
+    """Milestone 3 flow: the model reads and patches files with tool calls."""
+    def log(result: ChatResult, call: int) -> None:
+        names = [(c.get("function") or {}).get("name") for c in result.tool_calls]
+        log_call(result, request, "agent", call=call, tool_calls=names)
+
+    run = agent.run_agent(client, workspace, model, request, console, auto, max_calls, on_call=log)
+    if run.final_message:
+        console.print(Panel(escape(run.final_message), title="model notes", border_style="dim"))
+    if run.files_changed:
+        console.print(f"[green]changed:[/] {escape(', '.join(run.files_changed))}")
+    else:
+        console.print("No files were changed.")
+    if _NO_TOOL_SUPPORT.search(run.stop_reason):
+        console.print(
+            f"[red]{escape(model)} does not support tool calling.[/] Choose another model with /model "
+            f"or --model ('{NAME} models' lists tool-capable ones), or use --mode diff."
+        )
+    console.print(f"call limit: {run.limit} | model calls: {run.model_calls} | stopped: {escape(run.stop_reason)}")
+    if run.results:
+        print_total_stats(run.results)
+    else:
+        console.print("[dim]output tokens=unavailable  input tokens=unavailable  "
+                      "time=unavailable  cost=unavailable[/]")
+    return EditOutcome(bool(run.files_changed), run.stop_reason, run.results)
 
 
 def handle_whole_file_request(
@@ -328,7 +369,7 @@ def run_compare(
     """
     rows = []
     with tempfile.TemporaryDirectory(prefix="my_buddy-compare-") as tmp:
-        for mode in MODES:
+        for mode in COMPARE_MODES:
             copy = Workspace(cmp.copy_workspace(workspace.root, Path(tmp) / mode))
             console.rule(f"[bold]{mode}[/] mode  ({copy.root})")
             try:
@@ -376,7 +417,8 @@ HELP_TEXT = """[bold]Commands inside a session[/]
   /help           show this help
   /files          list files in the workspace
   /model [ID]     switch model (asks if no ID is given)
-  /mode [MODE]    switch edit mode: whole or diff (shows the current mode if none is given)
+  /mode [MODE]    switch edit mode: agent, whole or diff (shows the current mode if none is given)
+  /auto on|off    apply patches without asking (shows the current setting if none is given)
   /exit           quit
 Anything else is sent to the model as a request."""
 
@@ -388,11 +430,14 @@ def chat(
     yes: bool = YesOpt,
     mode: Optional[str] = ModeOpt,
     max_fix_attempts: int = FixOpt,
+    max_calls: int = MaxCallsOpt,
+    auto: bool = AutoOpt,
 ) -> None:
     """Start an interactive session in a workspace folder."""
     settings, client, ws, model_id = open_session(workspace, model)
     edit_mode = pick_mode(ws, mode)
-    banner(ws, model_id, edit_mode)
+    banner(ws, model_id, edit_mode, max_calls)
+    auto_apply = yes or auto
     while True:
         try:
             line = Prompt.ask(f"[bold magenta]{NAME}[/]").strip()
@@ -410,12 +455,19 @@ def chat(
         elif line == "/mode" or line.startswith("/mode "):
             arg = line[len("/mode"):].strip()
             if not arg:
-                console.print(f"mode: [yellow]{edit_mode}[/]  (use /mode whole or /mode diff)")
+                console.print(f"mode: [yellow]{edit_mode}[/]  (use /mode agent, whole or diff)")
             elif arg in MODES:
                 edit_mode = arg
                 console.print(f"mode: [yellow]{edit_mode}[/]")
             else:
                 console.print(f"Unknown mode {arg!r}. Use one of: {', '.join(MODES)}.")
+        elif line == "/auto" or line.startswith("/auto "):
+            arg = line[len("/auto"):].strip()
+            if arg in ("on", "off"):
+                auto_apply = arg == "on"
+            elif arg:
+                console.print("Use /auto on or /auto off.")
+            console.print(f"auto: [yellow]{'on' if auto_apply else 'off'}[/]")
         elif line.startswith("/model"):
             arg = line[len("/model"):].strip()
             model_id = arg or pick_model(Settings(api_key=None, default_model=None, models=settings.models), None)
@@ -424,7 +476,7 @@ def chat(
             console.print(f"Unknown command {line}. Type /help.")
         else:
             try:
-                handle_request(client, ws, model_id, line, yes, edit_mode, max_fix_attempts)
+                handle_request(client, ws, model_id, line, auto_apply, edit_mode, max_fix_attempts, max_calls)
             except LLMError as exc:
                 console.print(f"[red]Model call failed:[/] {exc}")
     console.print(f"Bye from {NAME}!")
@@ -438,15 +490,20 @@ def ask(
     yes: bool = YesOpt,
     mode: Optional[str] = ModeOpt,
     max_fix_attempts: int = FixOpt,
+    max_calls: int = MaxCallsOpt,
+    auto: bool = AutoOpt,
 ) -> None:
     """Send a single request and exit (handy for scripted comparisons)."""
     _, client, ws, model_id = open_session(workspace, model)
     edit_mode = pick_mode(ws, mode)
-    banner(ws, model_id, edit_mode)
+    banner(ws, model_id, edit_mode, max_calls)
     try:
-        handle_request(client, ws, model_id, request, yes, edit_mode, max_fix_attempts)
+        outcome = handle_request(client, ws, model_id, request, yes or auto, edit_mode, max_fix_attempts,
+                                 max_calls)
     except LLMError as exc:
         console.print(f"[red]Model call failed:[/] {exc}")
+        raise typer.Exit(1)
+    if (outcome.reason or "").startswith("model error:"):
         raise typer.Exit(1)
 
 
@@ -516,7 +573,8 @@ def models(
 def main(ctx: typer.Context) -> None:
     """my_buddy: a terminal coding assistant."""
     if ctx.invoked_subcommand is None:
-        ctx.invoke(chat, workspace=Path("."), model=None, yes=False, mode=None, max_fix_attempts=1)
+        ctx.invoke(chat, workspace=Path("."), model=None, yes=False, mode=None, max_fix_attempts=1,
+                   max_calls=10, auto=False)
 
 
 if __name__ == "__main__":
