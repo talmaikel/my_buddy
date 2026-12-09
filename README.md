@@ -49,10 +49,17 @@ Inside a session: `/help`, `/files`, `/model [ID]`, `/mode [agent|whole|diff]`, 
 `--mode` picks how the model sends its changes (default: `agent` when the workspace already has
 files, `whole` when it is empty). The current mode is shown in the banner.
 
-- `agent`: the model gets the file names only and works through native tool calls,
-  `read_file(path)`, `apply_diff(patch)` and `run_tests()`, until it answers in plain text or reaches
-  `--max-calls` (default 10). A patch goes through the same checks and repair as `diff` mode, and
-  the model must have read every existing file it changes. Each patch is shown and confirmed unless
+- `agent`: the model is not given any file names. It finds files itself and works through native
+  tool calls until it answers in plain text or reaches `--max-calls` (default 10). The tools:
+  `list_files(path?)` lists files, `search_text(query)` finds plain text and returns
+  `path:line_number: line` hits (it runs `grep -F`, without a shell), `read_file(path)` and
+  `read_lines(path, start_line, end_line)` read a file or part of it, `apply_diff(patch)` edits
+  and `run_tests()` runs the tests. All of them stay inside the workspace. `list_files` and
+  `search_text` skip `.env` files, `.git`, dependencies (`.venv`, `venv`, `site-packages`,
+  `node_modules`) and generated files (`__pycache__`, `.pytest_cache`, `*.pyc`, `.my_buddy`);
+  no tool can open a `.env` file (`.env`, `.env.local`, `prod.env`, ...). A search shows at most
+  200 hits. A patch goes through the same checks and repair as `diff` mode, and
+  the model must have read every existing file it changes (`read_lines` counts). Each patch is shown and confirmed unless
   `--auto` (or `--yes`, or `/auto on`) is set. Tool errors go back to the model. It needs a model
   that supports tools (`my_buddy models`).
 - `whole`: the model returns the complete content of every file it creates or changes.

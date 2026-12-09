@@ -17,7 +17,7 @@ from rich.markup import escape
 from rich.prompt import Confirm
 from rich.syntax import Syntax
 
-from my_buddy import diff_edit, sandbox
+from my_buddy import diff_edit, sandbox, search
 from my_buddy.workspace import Workspace, WorkspaceError
 
 TOOLS = [
@@ -60,6 +60,45 @@ TOOLS = [
             "parameters": {"type": "object", "properties": {}},
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_files",
+            "description": "List the files in the workspace, or under one folder of it, as relative paths.",
+            "parameters": {
+                "type": "object",
+                "properties": {"path": {"type": "string", "description": "Folder to list (default: all)."}},
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_lines",
+            "description": "Return only lines start_line to end_line (both included, counted from 1) of a file.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Path relative to the workspace."},
+                    "start_line": {"type": "integer"},
+                    "end_line": {"type": "integer"},
+                },
+                "required": ["path", "start_line", "end_line"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_text",
+            "description": "Search the workspace files for plain text. Returns 'path:line_number: line' hits.",
+            "parameters": {
+                "type": "object",
+                "properties": {"query": {"type": "string", "description": "Text to find (not a pattern)."}},
+                "required": ["query"],
+            },
+        },
+    },
 ]
 
 # Files that decide what is tested. The model may read them but never change them.
@@ -93,21 +132,31 @@ def run_tool(name: str, arguments_json: str, ctx: ToolContext) -> str:
     try:
         if name not in _HANDLERS:
             raise ToolError(f"unknown tool {name!r}. Available tools: {', '.join(_HANDLERS)}")
-        handler, required = _HANDLERS[name]
+        handler, required, optional = _HANDLERS[name]
         try:
-            # A tool without parameters may be called with an empty string.
-            arguments = {} if required is None and not arguments_json else json.loads(arguments_json)
+            # A tool with no required argument may be called with an empty string.
+            arguments = {} if not required and not arguments_json else json.loads(arguments_json)
         except (TypeError, ValueError) as exc:
             raise ToolError(f"arguments are not valid JSON: {exc}") from None
-        if required is None:
-            return handler(ctx)
         if not isinstance(arguments, dict):
             raise ToolError("arguments must be a JSON object")
-        if not isinstance(arguments.get(required), str) or not arguments[required]:
-            raise ToolError(f"missing required string argument: {required}")
-        return handler(arguments[required], ctx)
+        for key, kind in required.items():
+            if not _is_a(arguments.get(key), kind) or arguments[key] == "":
+                raise ToolError(f"missing required {_TYPE_NAMES[kind]} argument: {key}")
+        given = {key: arguments[key] for key in optional if arguments.get(key) is not None}
+        for key, value in given.items():
+            if not _is_a(value, optional[key]):
+                raise ToolError(f"argument {key} must be a {_TYPE_NAMES[optional[key]]}")
+        return handler(*(arguments[key] for key in required), ctx, **given)
     except Exception as exc:  # the model must get an answer for every tool call
         return f"error: {exc}"
+
+
+_TYPE_NAMES = {str: "string", int: "integer"}
+
+
+def _is_a(value, kind: type) -> bool:
+    return isinstance(value, kind) and not isinstance(value, bool)  # True is not a line number
 
 
 def _remember(ctx: ToolContext, rel: str) -> None:
@@ -129,6 +178,35 @@ def _read_file(path: str, ctx: ToolContext) -> str:
     if not full.is_file():
         raise ToolError(f"file not found: {path}")
     return ctx.snapshot.texts[rel]
+
+
+def _list_files(ctx: ToolContext, path: str = ".") -> str:
+    files = search.visible_files(ctx.workspace, path or ".")
+    return "\n".join(files) if files else "no files"
+
+
+def _read_lines(path: str, start_line: int, end_line: int, ctx: ToolContext) -> str:
+    if start_line < 1 or end_line < start_line:
+        raise ToolError("start_line must be at least 1 and end_line must not be before it")
+    # Counts as reading the file: apply_diff may edit it, and checks the whole file is unchanged.
+    lines = _read_file(path, ctx).split("\n")
+    if lines[-1] == "":
+        lines.pop()
+    if start_line > len(lines):
+        raise ToolError(f"{path} has only {len(lines)} lines")
+    return "\n".join(lines[start_line - 1:end_line]) + "\n"
+
+
+def _search_text(query: str, ctx: ToolContext) -> str:
+    if "\n" in query:
+        raise ToolError("query must be a single line")
+    hits = search.search_text(ctx.workspace, query)
+    if not hits:
+        return f"no matches for {query!r}"
+    more = len(hits) - search.MAX_HITS
+    if more > 0:
+        hits = hits[:search.MAX_HITS] + [f"({more} more matches not shown; search for something longer)"]
+    return "\n".join(hits)
 
 
 def touched_paths(patch: str) -> list[str]:
@@ -218,9 +296,12 @@ def _apply_diff(patch: str, ctx: ToolContext) -> str:
     return f"applied to {', '.join(paths)}\n{report}"
 
 
-# tool name -> (function, its one required argument or None)
+# tool name -> (function, required arguments in the function's order, optional arguments)
 _HANDLERS = {
-    "read_file": (_read_file, "path"),
-    "apply_diff": (_apply_diff, "patch"),
-    "run_tests": (_run_tests, None),
+    "read_file": (_read_file, {"path": str}, {}),
+    "apply_diff": (_apply_diff, {"patch": str}, {}),
+    "run_tests": (_run_tests, {}, {}),
+    "list_files": (_list_files, {}, {"path": str}),
+    "read_lines": (_read_lines, {"path": str, "start_line": int, "end_line": int}, {}),
+    "search_text": (_search_text, {"query": str}, {}),
 }

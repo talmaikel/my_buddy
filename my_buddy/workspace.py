@@ -9,6 +9,12 @@ IGNORED_DIRS = {".git", ".venv", "venv", "__pycache__", ".pytest_cache", "node_m
 IGNORED_FILES = {".env", ".gitkeep"}
 
 
+def is_secret_name(name: str) -> bool:
+    """Whether a file name is a .env file: ".env", ".env.local", "prod.env" ... in any letter case."""
+    name = name.lower()
+    return name.startswith(".env") or name.endswith(".env")
+
+
 class WorkspaceError(ValueError):
     """Raised when a path is outside the workspace or otherwise not allowed."""
 
@@ -34,7 +40,8 @@ class Workspace:
             raise WorkspaceError(f"path escapes the workspace: {rel_path}")
         rel_parts = full.relative_to(self.root).parts
         # Compared in lower case: on case-insensitive disks ".ENV" opens ".env".
-        if any(part.lower() in IGNORED_DIRS for part in rel_parts) or full.name.lower() in IGNORED_FILES:
+        if any(part.lower() in IGNORED_DIRS for part in rel_parts) or full.name.lower() in IGNORED_FILES \
+                or is_secret_name(full.name):
             raise WorkspaceError(f"path is not accessible: {rel_path}")
         return full
 
@@ -61,5 +68,10 @@ class Workspace:
             if any(part in IGNORED_DIRS for part in rel_parts):
                 continue
             if path.is_file() and path.name not in IGNORED_FILES:
-                files.append(path.relative_to(self.root).as_posix())
+                rel = path.relative_to(self.root).as_posix()
+                try:
+                    self.resolve(rel)  # leaves out .env files and links to them or out of the workspace
+                except WorkspaceError:
+                    continue
+                files.append(rel)
         return files

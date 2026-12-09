@@ -79,7 +79,7 @@ def test_read_patch_finish(ws):
     assert result.final_message == "Done."
     assert [m["tool_call_id"] for m in tool_messages(client)] == ["c1", "c2"]
     first_user = client.calls[0][1]["content"]
-    assert "recipe.py" in first_user and "return amount" not in first_user
+    assert "recipe.py" not in first_user and "return amount" not in first_user
 
 
 def test_read_outside_workspace_is_refused(ws):

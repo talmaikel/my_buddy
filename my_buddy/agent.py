@@ -16,13 +16,17 @@ from my_buddy.workspace import Workspace
 SYSTEM_PROMPT = """You are my_buddy, a careful coding assistant working inside a project folder (the workspace).
 Write clean, runnable Python 3 code that uses only the standard library unless told otherwise.
 
-You work through three tools:
+You work through these tools:
+- list_files(path): lists the files in the workspace; path (a sub-folder) is optional.
+- search_text(query): finds plain text in the workspace and returns "path:line_number: line" hits.
 - read_file(path): returns the content of a file.
+- read_lines(path, start_line, end_line): returns only that range of lines.
 - apply_diff(patch): applies a unified diff. Either every file in it changes or none does.
 - run_tests(): runs the project's tests and returns the output and exit status.
 
 Rules:
-- Read a file with read_file before you edit it.
+- You are not given the file names. Find the files you need with list_files and search_text.
+- Read a file with read_file or read_lines before you edit it.
 - Every edit must be a unified diff sent to apply_diff: "--- a/<path>" and "+++ b/<path>" headers
   ("--- /dev/null" for a new file), "@@ -start,count +start,count @@" hunks and 3 lines of
   unchanged context copied exactly from the file.
@@ -58,13 +62,11 @@ class AgentResult:
     tests: Optional[sandbox.SuiteResult] = None  # last test run, for the files as they are now
 
 
-def build_messages(workspace: Workspace, request: str) -> list[dict]:
-    """System prompt + the request and the names (not the contents) of the workspace files."""
-    files = workspace.list_files()
-    listing = "Files in the workspace:\n" + "\n".join(files) if files else "The workspace is empty."
+def build_messages(request: str) -> list[dict]:
+    """System prompt + the request. The model finds the files itself with its tools."""
     return [
         {"role": "system", "content": SYSTEM_PROMPT},
-        {"role": "user", "content": f"{listing}\n\nDeveloper request:\n{request}"},
+        {"role": "user", "content": f"Developer request:\n{request}"},
     ]
 
 
@@ -84,7 +86,7 @@ def _record(name: str, arguments_json: str, output: str) -> ToolCallRecord:
             args = f"{len(arguments['patch'].splitlines())}-line patch"
     except (TypeError, ValueError, KeyError, AttributeError):
         args = _short(str(arguments_json))
-    if name == "read_file" and not output.startswith("error: "):
+    if name in ("read_file", "read_lines") and not output.startswith("error: "):
         result = f"{len(output.splitlines())} lines"
     else:
         result = _short(output, 160)
@@ -136,7 +138,7 @@ def run_agent(
     call a tool span under the model call that requested it.
     """
     ctx = tools.ToolContext(workspace, console, auto, test_timeout=test_timeout, test_runner=test_runner)
-    messages = build_messages(workspace, request)
+    messages = build_messages(request)
     run = AgentResult(LIMIT_REACHED, 0, max_calls, files_changed=ctx.files_changed)
 
     def model_call() -> Optional[ChatResult]:
