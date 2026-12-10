@@ -5,6 +5,7 @@
     my_buddy ask   "request" [--workspace PATH] ...                     one request, then exit
     my_buddy compare "request" --check "COMMAND" ...  whole-file vs diff editing on temporary copies
     my_buddy models                                  check models on OpenRouter
+    my_buddy undo [--workspace PATH] [--force]        revert the last edit the harness applied
     my_buddy search "query" [--workspace PATH]        semantic code search
     my_buddy search-eval [--workspace PATH]           compare grep and semantic search
     my_buddy bench --revision REV --models A,B --request-file FILE [--max-calls N]
@@ -29,7 +30,7 @@ from rich.prompt import Confirm, Prompt
 from rich.syntax import Syntax
 from rich.table import Table
 
-from my_buddy import NAME, __version__, agent, bench, compare as cmp, diff_edit, lookup_eval, sandbox, semantic, tracing, whole_file
+from my_buddy import NAME, __version__, agent, bench, compare as cmp, diff_edit, lookup_eval, sandbox, semantic, tracing, undo, whole_file
 from my_buddy.config import Settings, data_dir
 from my_buddy.llm import ChatResult, LLMError, OpenRouterClient
 from my_buddy.workspace import Workspace, WorkspaceError
@@ -284,9 +285,10 @@ def whole_file_attempt(workspace: Workspace, result: ChatResult, auto_yes: bool)
     if not auto_yes and not Confirm.ask(f"Write {len(edits)} file(s) to the workspace?", default=True):
         console.print("Skipped. No files were changed.")
         return EditOutcome(False, "skipped by the user")
-    for edit in edits:
-        workspace.write_text(edit.path, edit.content)
-        console.print(f"[green]wrote[/] {edit.path}")
+    with undo.recording(workspace, [edit.path for edit in edits]):
+        for edit in edits:
+            workspace.write_text(edit.path, edit.content)
+            console.print(f"[green]wrote[/] {edit.path}")
     return EditOutcome(True)
 
 
@@ -361,7 +363,8 @@ def diff_attempt(
         return "skipped", None, patch
     try:
         # Checks run again here: a file may have changed while we waited for confirmation.
-        diff_edit.apply_patch(workspace, checked.patch, snapshot)
+        with undo.recording(workspace, checked.paths):
+            diff_edit.apply_patch(workspace, checked.patch, snapshot)
     except diff_edit.PatchError as exc:
         console.print(f"[red]Rejected patch:[/] {escape(str(exc))}. No files were changed.")
         return "rejected", str(exc), patch
@@ -720,6 +723,28 @@ def bench_cmd(
         tracing.flush()
     console.print(bench.table(rows))
     console.print(f"[dim]saved to {bench.save_rows(rows, revision, request, max_calls)}[/]")
+
+
+@app.command(name="undo")
+def undo_cmd(
+    workspace: Path = WorkspaceOpt,
+    force: bool = typer.Option(False, "--force", help="Undo even if files changed since the edit."),
+) -> None:
+    """Revert the last edit the harness applied. Run it again to revert the one before."""
+    ws = open_workspace(workspace)
+    try:
+        undone = undo.undo_last(ws, force)
+    except undo.UndoError as exc:
+        console.print(f"[red]{escape(str(exc))}[/]")
+        raise typer.Exit(1)
+    if undone is None:
+        print_plain("nothing to undo")
+        return
+    restored, deleted = undone
+    for rel in restored:
+        print_plain(f"restored {rel}")
+    for rel in deleted:
+        print_plain(f"deleted {rel}")
 
 
 @app.callback(invoke_without_command=True)

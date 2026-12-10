@@ -38,11 +38,22 @@ my_buddy compare "round the results" -w workspace -m openai/gpt-4o-mini \
     --check "python -m pytest -q" --timeout 30  # whole-file vs diff on the same change
 my_buddy models                                 # cheapest tool-capable models on OpenRouter
 my_buddy models openai/gpt-4o-mini              # check one model's price and tool support
+my_buddy undo -w workspace                      # revert the last edit my_buddy applied
 my_buddy --help
 ```
 
 Inside a session: `/help`, `/files`, `/model [ID]`, `/mode [agent|whole|diff]`, `/auto on|off`,
 `/exit`.
+
+### Undoing edits
+
+`my_buddy undo -w WORKSPACE` reverts the last edit the harness applied, in any edit mode: it
+restores the files the edit changed, deletes the files it created and prints both. Run it again to
+revert the edit before that. In agent mode each applied patch counts as one edit.
+
+If a file was changed after the edit, nothing is undone and the command exits with an error;
+`--force` undoes anyway and overwrites those changes. The saved copies are kept per workspace in
+`.my_buddy/undo/`.
 
 ### Edit modes
 

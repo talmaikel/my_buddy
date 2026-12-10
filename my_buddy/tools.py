@@ -17,7 +17,7 @@ from rich.markup import escape
 from rich.prompt import Confirm
 from rich.syntax import Syntax
 
-from my_buddy import diff_edit, sandbox, search, semantic
+from my_buddy import diff_edit, sandbox, search, semantic, undo
 from my_buddy.workspace import Workspace, WorkspaceError
 
 TOOLS = [
@@ -301,7 +301,8 @@ def _apply_diff(patch: str, ctx: ToolContext) -> str:
         if not accepted:
             raise ToolError("the user rejected this patch")
     # Checks run again here: a file may have changed while we waited for confirmation.
-    diff_edit.apply_patch(ctx.workspace, checked.patch, ctx.snapshot)
+    with undo.recording(ctx.workspace, paths):
+        diff_edit.apply_patch(ctx.workspace, checked.patch, ctx.snapshot)
 
     for rel in paths:
         _remember(ctx, rel)  # the model wrote this version, so it may patch it again
