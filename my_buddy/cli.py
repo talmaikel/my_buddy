@@ -7,6 +7,8 @@
     my_buddy models                                  check models on OpenRouter
     my_buddy search "query" [--workspace PATH]        semantic code search
     my_buddy search-eval [--workspace PATH]           compare grep and semantic search
+    my_buddy bench --revision REV --models A,B --request-file FILE [--max-calls N]
+                                                     same request, several models, acceptance tests
 """
 
 from __future__ import annotations
@@ -27,7 +29,7 @@ from rich.prompt import Confirm, Prompt
 from rich.syntax import Syntax
 from rich.table import Table
 
-from my_buddy import NAME, __version__, agent, compare as cmp, diff_edit, lookup_eval, sandbox, semantic, tracing, whole_file
+from my_buddy import NAME, __version__, agent, bench, compare as cmp, diff_edit, lookup_eval, sandbox, semantic, tracing, whole_file
 from my_buddy.config import Settings, data_dir
 from my_buddy.llm import ChatResult, LLMError, OpenRouterClient
 from my_buddy.workspace import Workspace, WorkspaceError
@@ -663,6 +665,61 @@ def search_eval(workspace: Path = WorkspaceOpt) -> None:
     console.rule("summary")
     for method in methods:
         print_plain(f"{method:<9} hits: {hits[method]}/{len(questions)}   lookup time: {seconds[method]:.3f}s")
+
+
+def choose_another_model(model: str, reason: str) -> Optional[str]:
+    """Ask for a replacement for a model that cannot be used. Enter skips it."""
+    if _NO_TOOL_SUPPORT.search(reason):
+        console.print(f"{escape(model)} does not support tool calling ('{NAME} models' lists models that do).")
+    try:
+        return Prompt.ask("Another model ID (Enter to skip)", default="", show_default=False).strip() or None
+    except EOFError:
+        return None
+
+
+@app.command(name="bench")
+def bench_cmd(
+    revision: str = typer.Option(..., "--revision", help="Git revision of the workspace every model starts from."),
+    models_list: str = typer.Option(..., "--models", help="Model IDs separated by commas, run in this order."),
+    request_file: Path = typer.Option(..., "--request-file", help="Text file with the request."),
+    max_calls: int = MaxCallsOpt,
+    workspace: Path = typer.Option(
+        Path(__file__).resolve().parent.parent / "workspace", "--workspace", "-w",
+        help="Project folder to benchmark (default: the demo workspace).",
+    ),
+    test_timeout: float = TestTimeoutOpt,
+) -> None:
+    """Run one request with several models and check each result with the acceptance tests."""
+    model_ids = [m.strip() for m in models_list.split(",") if m.strip()]
+    try:
+        request = request_file.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeError) as exc:
+        console.print(f"[red]Cannot read the request file:[/] {escape(str(exc))}")
+        raise typer.Exit(1)
+    if not model_ids or not request:
+        console.print("[red]Give at least one model and a request file that is not empty.[/]")
+        raise typer.Exit(2)
+    ws = open_workspace(workspace)
+    try:
+        client = OpenRouterClient(Settings.load())
+    except LLMError as exc:
+        console.print(f"[red]{escape(str(exc))}[/]")
+        raise typer.Exit(1)
+    tracing.init()
+
+    def log(result: ChatResult, call: int) -> None:
+        log_call(result, request, "bench", call=call)
+
+    try:
+        rows = bench.run_bench(client, ws, revision, model_ids, request, max_calls, test_timeout, console,
+                               choose_another_model, on_call=log)
+    except bench.BenchError as exc:
+        console.print(f"[red]{escape(str(exc))}[/]")
+        raise typer.Exit(1)
+    finally:
+        tracing.flush()
+    console.print(bench.table(rows))
+    console.print(f"[dim]saved to {bench.save_rows(rows, revision, request, max_calls)}[/]")
 
 
 @app.callback(invoke_without_command=True)

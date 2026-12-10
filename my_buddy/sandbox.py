@@ -102,20 +102,26 @@ def copy_for_testing(source: Path, dest: Path) -> Path:
     return dest
 
 
-def _run_command(copy: Path, name: str) -> list[str]:
+def _run_command(copy: Path, name: str, tests: list[str] = [], env: dict[str, str] | None = None) -> list[str]:
+    variables = [arg for key, value in (env or {}).items() for arg in ("-e", f"{key}={value}")]
     user = ["--user", f"{os.getuid()}:{os.getgid()}"] if hasattr(os, "getuid") else []
     return [
-        "run", "--rm", "--network", "none", "--name", name, *user,
+        "run", "--rm", "--network", "none", "--name", name, *user, *variables,
         "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--memory", "512m", "--pids-limit", "256",
         "-v", f"{copy}:/work", "-w", "/work", IMAGE,
-        *TEST_COMMAND, f"--junitxml={REPORT_FILE}",
+        *TEST_COMMAND, *tests, f"--junitxml={REPORT_FILE}",
     ]
 
 
 def run_tests(
-    root: Path, timeout: float = DEFAULT_TIMEOUT_S, log: Callable[[str], None] = lambda message: None
+    root: Path, timeout: float = DEFAULT_TIMEOUT_S, log: Callable[[str], None] = lambda message: None,
+    tests: list[str] = [], env: dict[str, str] | None = None,
 ) -> SuiteResult:
-    """Run the test suite on a copy of the workspace at `root`. Never raises for a bad run."""
+    """Run the test suite on a copy of the workspace at `root`. Never raises for a bad run.
+
+    `tests` limits the run to those paths. `env` sets variables in the container; nothing from this
+    machine's environment is passed in.
+    """
     problem = ensure_image(log)
     if problem:
         return unverified(problem)
@@ -127,7 +133,7 @@ def run_tests(
             name = f"my_buddy-test-{uuid.uuid4().hex[:12]}"
             finished = False
             try:
-                proc = _docker(_run_command(copy, name), timeout)
+                proc = _docker(_run_command(copy, name, tests, env), timeout)
                 finished = True
             except subprocess.TimeoutExpired:
                 return unverified(f"the tests timed out after {timeout:g}s")

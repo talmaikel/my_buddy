@@ -14,6 +14,9 @@ from my_buddy.workspace import Workspace, WorkspaceError, is_secret_name
 
 SKIPPED_DIRS = {".git", ".venv", "venv", "site-packages", "node_modules", "__pycache__", ".pytest_cache",
                 ".my_buddy"}
+# The harness's own acceptance tests: never listed, searched or indexed, even if the workspace
+# is a folder that contains them.
+HIDDEN_DIR = Path(__file__).resolve().parent.parent / "acceptance"
 MAX_HITS = 200  # keeps one search from filling the model's context
 MAX_LINE = 300
 _BATCH = 500  # files per grep call, to stay under the command-line length limit
@@ -51,6 +54,8 @@ def visible_files(workspace: Workspace, sub_path: str = ".") -> list[str]:
             except WorkspaceError:
                 continue
             # A link must not be a way into a skipped file, so check its target too.
+            if full.is_relative_to(HIDDEN_DIR):
+                continue
             if full.is_file() and not _skipped((name,)) and not _skipped(full.relative_to(workspace.root).parts):
                 files.append(rel)
     return sorted(files)
