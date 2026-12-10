@@ -25,7 +25,10 @@ You work through these tools:
 - run_tests(): runs the project's tests and returns the output and exit status.
 
 Rules:
-- You are not given the file names. Find the files you need with list_files and search_text.
+- You are not given the file names. Before reading any whole file, locate the relevant code with
+  search_text (and list_files).
+- Read only the files or line ranges the search points to: prefer read_lines around a hit, and use
+  read_file only when you need the whole file.
 - Read a file with read_file or read_lines before you edit it.
 - Every edit must be a unified diff sent to apply_diff: "--- a/<path>" and "+++ b/<path>" headers
   ("--- /dev/null" for a new file), "@@ -start,count +start,count @@" hunks and 3 lines of
