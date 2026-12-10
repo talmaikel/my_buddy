@@ -324,18 +324,39 @@ def _locate(file_lines: list[str], old: list[str], stated_start: int, where: str
     return matches[0]
 
 
+def _git_header(old_line: str, new_line: str) -> list[str]:
+    """The "diff --git" line for a "--- " / "+++ " pair, or nothing for paths without a/ b/.
+
+    With --recount, git needs it to see where the previous file's last hunk ends; without it the
+    next "--- a/path" is read as a removed line.
+    """
+    old, old_prefixed = _strip_prefix(old_line[4:])
+    new, new_prefixed = _strip_prefix(new_line[4:])
+    if not (old_prefixed and new_prefixed):
+        return []
+    header = [f"diff --git a/{new if old == DEV_NULL else old} b/{old if new == DEV_NULL else new}"]
+    # After a "diff --git" line, git also wants to be told that a file is created or deleted.
+    if old == DEV_NULL:
+        header.append("new file mode 100644")
+    elif new == DEV_NULL:
+        header.append("deleted file mode 100644")
+    return header
+
+
 def repair_patch(patch: str, snapshot: Snapshot) -> tuple[str, list[str]]:
-    """Fix the two common model mistakes, using the snapshot the model was shown.
+    """Fix common model mistakes, using the snapshot the model was shown.
 
     - strips line-number prefixes ("  53 | code") from hunk lines, keeping the +/-/space sign;
     - finds each hunk's old side (context + removed lines) in the file, comparing with .rstrip(),
-      rewrites those lines with the exact file text and recomputes the @@ numbers.
+      rewrites those lines with the exact file text and recomputes the @@ numbers;
+    - adds a missing "diff --git" line before each file header.
     New files (--- /dev/null) are left as they are. Returns (repaired patch, what was fixed).
     Raises PatchError if a hunk cannot be placed (no match, or two equally close matches).
     """
     lines = patch.splitlines()
     out: list[str] = []
-    prefixes = exact = headers = 0
+    prefixes = exact = headers = git_headers = 0
+    has_git_header = False  # for the file header that comes next
     old_path: str | None = None
     offset = hunk_no = 0
     i = 0
@@ -345,11 +366,17 @@ def repair_patch(patch: str, snapshot: Snapshot) -> tuple[str, list[str]]:
             path, _ = _strip_prefix(line[4:])
             old_path = None if path == DEV_NULL else path
             offset = hunk_no = 0
+            if not has_git_header:
+                added = _git_header(line, lines[i + 1])
+                out += added
+                git_headers += bool(added)
+            has_git_header = False
             out += lines[i:i + 2]
             i += 2
             continue
         header = _HUNK_HEADER.match(line)
         if not header:
+            has_git_header = has_git_header or line.startswith("diff --git ")
             out.append(line)
             i += 1
             continue
@@ -425,6 +452,8 @@ def repair_patch(patch: str, snapshot: Snapshot) -> tuple[str, list[str]]:
         fixes.append(f"restored the exact file text (whitespace) of {exact} line(s)")
     if headers:
         fixes.append(f"recomputed {headers} hunk header(s)")
+    if git_headers:
+        fixes.append(f"added {git_headers} 'diff --git' line(s)")
     if not fixes:
         raise PatchError("found nothing to repair")
     return "\n".join(out) + "\n", fixes

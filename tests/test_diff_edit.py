@@ -250,8 +250,9 @@ def test_closest_match_to_stated_line_wins(ws):
 
 def test_new_file_hunks_are_left_alone(ws):
     patch = "--- /dev/null\n+++ b/units.py\n@@ -0,0 +1,1 @@\n+  1 | TSP_ML = 5\n"
-    with pytest.raises(diff_edit.PatchError, match="nothing to repair"):
-        diff_edit.repair_patch(patch, diff_edit.take_snapshot(ws))
+    repaired, fixes = diff_edit.repair_patch(patch, diff_edit.take_snapshot(ws))
+    assert repaired == "diff --git a/units.py b/units.py\nnew file mode 100644\n" + patch
+    assert fixes == ["added 1 'diff --git' line(s)"]
 
 
 # --- self-correction retry --------------------------------------------------------------------
@@ -315,3 +316,23 @@ def test_max_fix_attempts_limits_calls(ws, logged, capsys):
     out = capsys.readouterr().out
     assert len(client.calls) == 3 and "attempt 3/3" in out and "calls=3" in out
     assert (ws.root / "recipe.py").read_text() == ORIGINAL
+
+
+@pytest.mark.parametrize("second_file", [
+    "--- a/formatter.py\n+++ b/formatter.py\n@@ -1,9 +1,9 @@\n def show(x):\n-    print(x)\n+    print(f\"{x} g\")\n",
+    "--- /dev/null\n+++ b/weight.py\n@@ -0,0 +1,7 @@\n+TOTAL = 0\n",
+])
+def test_two_file_patch_with_wrong_hunk_counts(ws, second_file):
+    (ws.root / "formatter.py").write_text("def show(x):\n    print(x)\n")
+    patch = (
+        "--- a/recipe.py\n+++ b/recipe.py\n@@ -1,9 +1,9 @@\n def scale(amount, factor):\n"
+        "-    return amount * factor\n+    return round(amount * factor, 2)\n \n"
+    ) + second_file
+    snapshot = diff_edit.take_snapshot(ws)
+    checked = diff_edit.check_patch(ws, patch, snapshot)
+    diff_edit.apply_patch(ws, checked.patch, snapshot)
+    assert "round(" in (ws.root / "recipe.py").read_text()
+    if "weight.py" in second_file:
+        assert (ws.root / "weight.py").read_text() == "TOTAL = 0\n"
+    else:
+        assert 'print(f"{x} g")' in (ws.root / "formatter.py").read_text()

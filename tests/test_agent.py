@@ -162,3 +162,16 @@ def test_model_without_tools(ws, logged, capsys):
 
 def test_agent_is_default_for_existing_project(ws, tmp_path):
     assert cli.pick_mode(ws, None) == "agent"
+
+
+@pytest.mark.parametrize("context", [
+    "",  # the file's line holds only 4 spaces, the model writes an empty line
+    " ",
+])
+def test_empty_context_line_matches_whitespace_only_line(ws, context):
+    (ws.root / "recipe.py").write_text("def f():\n    a = 1\n    \n    return a\n")
+    patch = f"--- a/recipe.py\n+++ b/recipe.py\n@@ -2,3 +2,3 @@\n     a = 1\n{context}\n-    return a\n+    return a + 1\n"
+    ctx = tools.ToolContext(ws, cli.console, auto=True)
+    tools.run_tool("read_file", '{"path": "recipe.py"}', ctx)
+    assert tools.run_tool("apply_diff", json.dumps({"patch": patch}), ctx).startswith("applied to recipe.py")
+    assert (ws.root / "recipe.py").read_text() == "def f():\n    a = 1\n    \n    return a + 1\n"
