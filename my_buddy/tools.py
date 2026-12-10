@@ -17,7 +17,7 @@ from rich.markup import escape
 from rich.prompt import Confirm
 from rich.syntax import Syntax
 
-from my_buddy import diff_edit, sandbox, search
+from my_buddy import diff_edit, sandbox, search, semantic
 from my_buddy.workspace import Workspace, WorkspaceError
 
 TOOLS = [
@@ -95,6 +95,19 @@ TOOLS = [
             "parameters": {
                 "type": "object",
                 "properties": {"query": {"type": "string", "description": "Text to find (not a pattern)."}},
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "semantic_search",
+            "description": f"Find the {semantic.TOP_K} Python functions closest in meaning to a description. "
+            "Returns 'path:start_line-end_line name (score)'; read those lines with read_lines.",
+            "parameters": {
+                "type": "object",
+                "properties": {"query": {"type": "string", "description": "What the code you want does."}},
                 "required": ["query"],
             },
         },
@@ -209,6 +222,14 @@ def _search_text(query: str, ctx: ToolContext) -> str:
     return "\n".join(hits)
 
 
+def _semantic_search(query: str, ctx: ToolContext) -> str:
+    with ctx.console.status("searching the code index ..."):
+        found = semantic.semantic_search(ctx.workspace, query)
+    if not found:
+        return "no Python code to search"
+    return "\n".join(f"{b.path}:{b.start_line}-{b.end_line} {b.name} ({score:.3f})" for b, score in found)
+
+
 def touched_paths(patch: str) -> list[str]:
     """Every path the patch names, including those on "diff --git" lines."""
     paths, _ = diff_edit.patch_paths(patch)
@@ -304,4 +325,5 @@ _HANDLERS = {
     "list_files": (_list_files, {}, {"path": str}),
     "read_lines": (_read_lines, {"path": str, "start_line": int, "end_line": int}, {}),
     "search_text": (_search_text, {"query": str}, {}),
+    "semantic_search": (_semantic_search, {"query": str}, {}),
 }

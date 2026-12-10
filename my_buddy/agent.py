@@ -19,6 +19,9 @@ Write clean, runnable Python 3 code that uses only the standard library unless t
 You work through these tools:
 - list_files(path): lists the files in the workspace; path (a sub-folder) is optional.
 - search_text(query): finds plain text in the workspace and returns "path:line_number: line" hits.
+- semantic_search(query): finds the Python functions closest in meaning to a description, for when
+  you do not know the exact text. Returns "path:start_line-end_line name (score)"; read those lines
+  with read_lines.
 - read_file(path): returns the content of a file.
 - read_lines(path, start_line, end_line): returns only that range of lines.
 - apply_diff(patch): applies a unified diff. Either every file in it changes or none does.
