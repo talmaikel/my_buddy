@@ -1,0 +1,26 @@
+[
+  {
+    "question": "Where is load_recipe defined?",
+    "answer": {"path": "loader.py", "function": "load_recipe"},
+    "grep_terms": ["def load_recipe"],
+    "wording": "load_recipe function"
+  },
+  {
+    "question": "Where is is_integer used?",
+    "answer": {"path": "scaler.py", "function": "scale_ingredients"},
+    "grep_terms": ["is_integer"],
+    "wording": "where is_integer is used"
+  },
+  {
+    "question": "Which function converts spoons and cups to milliliters?",
+    "answer": {"path": "scaler.py", "function": "scale_ingredients"},
+    "grep_terms": ["tbsp"],
+    "wording": "convert spoon measurements to milliliters"
+  },
+  {
+    "question": "Which test checks that quantities are rounded to two decimals?",
+    "answer": {"path": "tests/test_recipe.py", "function": "test_quantities_are_rounded_to_two_decimals"},
+    "grep_terms": ["round"],
+    "wording": "test that quantities are rounded to two decimal places"
+  }
+]

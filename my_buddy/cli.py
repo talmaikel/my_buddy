@@ -5,6 +5,8 @@
     my_buddy ask   "request" [--workspace PATH] ...                     one request, then exit
     my_buddy compare "request" --check "COMMAND" ...  whole-file vs diff editing on temporary copies
     my_buddy models                                  check models on OpenRouter
+    my_buddy search "query" [--workspace PATH]        semantic code search
+    my_buddy search-eval [--workspace PATH]           compare grep and semantic search
 """
 
 from __future__ import annotations
@@ -25,7 +27,7 @@ from rich.prompt import Confirm, Prompt
 from rich.syntax import Syntax
 from rich.table import Table
 
-from my_buddy import NAME, __version__, agent, compare as cmp, diff_edit, sandbox, tracing, whole_file
+from my_buddy import NAME, __version__, agent, compare as cmp, diff_edit, lookup_eval, sandbox, semantic, tracing, whole_file
 from my_buddy.config import Settings, data_dir
 from my_buddy.llm import ChatResult, LLMError, OpenRouterClient
 from my_buddy.workspace import Workspace, WorkspaceError
@@ -596,6 +598,71 @@ def models(
             "yes" if "tools" in (m.get("supported_parameters") or []) else "[red]no[/]",
         )
     console.print(table)
+
+
+def open_workspace(path: Path) -> Workspace:
+    """A workspace for commands that need no model or API key."""
+    try:
+        return Workspace(path)
+    except WorkspaceError as exc:
+        console.print(f"[red]{escape(str(exc))}[/]")
+        raise typer.Exit(1)
+
+
+def print_plain(text: str) -> None:
+    """Print as is: names such as <module> or [x] are not rich markup, and lines are not wrapped."""
+    console.print(text, markup=False, highlight=False, soft_wrap=True)
+
+
+@app.command(name="search")
+def search_cmd(
+    query: str = typer.Argument(..., help="What the code you are looking for does."),
+    workspace: Path = WorkspaceOpt,
+) -> None:
+    """Find the 3 functions or blocks closest in meaning to a query."""
+    found = semantic.semantic_search(open_workspace(workspace), query)
+    if not found:
+        print_plain("no Python code to search")
+    for block, score in found:
+        print_plain(lookup_eval.describe(block, score))
+
+
+@app.command(name="search-eval")
+def search_eval(workspace: Path = WorkspaceOpt) -> None:
+    """Compare grep and semantic search on the questions in evals/lookup_questions.json."""
+    ws = open_workspace(workspace)
+    try:
+        questions = lookup_eval.load_questions(lookup_eval.QUESTIONS_FILE)
+    except ValueError as exc:
+        console.print(f"[red]{escape(str(exc))}[/]")
+        raise typer.Exit(1)
+    print_plain(f"index ready in {lookup_eval.prepare(ws):.2f}s (not part of the lookup times)")
+
+    methods = {"grep": lookup_eval.grep_lookup, "semantic": lookup_eval.semantic_lookup}
+    hits = dict.fromkeys(methods, 0)
+    seconds = dict.fromkeys(methods, 0.0)
+    for number, question in enumerate(questions, 1):
+        console.rule(f"question {number}")
+        print_plain(f"question:      {question.question}")
+        print_plain(f"marked answer: {question.answer_path} {question.answer_function}")
+        print_plain(f"grep terms:    {', '.join(repr(term) for term in question.grep_terms)}")
+        print_plain(f"wording:       {question.wording!r}")
+        for method, lookup in methods.items():
+            result = lookup(ws, question)
+            found = any(lookup_eval.is_answer(block, question) for block in result.blocks)
+            hits[method] += found
+            seconds[method] += result.seconds
+            print_plain(f"\n{method}: {'HIT' if found else 'miss'}")
+            for i, block in enumerate(result.blocks):
+                score = None if result.scores is None else result.scores[i]
+                mark = "  <- answer" if lookup_eval.is_answer(block, question) else ""
+                print_plain(f"  {i + 1}. {lookup_eval.describe(block, score)}{mark}")
+            if not result.blocks:
+                print_plain("  no matches")
+
+    console.rule("summary")
+    for method in methods:
+        print_plain(f"{method:<9} hits: {hits[method]}/{len(questions)}   lookup time: {seconds[method]:.3f}s")
 
 
 @app.callback(invoke_without_command=True)
